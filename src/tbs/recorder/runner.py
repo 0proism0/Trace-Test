@@ -99,10 +99,11 @@ def head_commit(repo: str) -> str:
 
 
 def _load_report(report_file: Path) -> dict[str, TestTrace]:
-    """Load per-test outcomes, durations, coverage and file deps from the plugin."""
-    if not report_file.exists():
-        return {}
-    data = json.loads(report_file.read_text())
+    """Load and merge per-worker report part files written by the plugin.
+    (One part per process, so plain pytest and pytest-xdist both work.)"""
+    data: dict = {}
+    for part in sorted(report_file.parent.glob(f"{report_file.name}.*")):
+        data.update(json.loads(part.read_text()))
     return {
         nid: TestTrace(
             test_id=nid,
@@ -138,7 +139,8 @@ def run_and_record(repo: str, pytest_args: list[str] | None = None,
     repo = str(Path(repo).resolve())
     report_file = Path(repo) / ".tbs" / "recording.report.json"
     report_file.parent.mkdir(exist_ok=True)
-    report_file.unlink(missing_ok=True)
+    for old_part in report_file.parent.glob(f"{report_file.name}.*"):
+        old_part.unlink()
 
     env = dict(os.environ)
     env["TBS_REPO"] = repo

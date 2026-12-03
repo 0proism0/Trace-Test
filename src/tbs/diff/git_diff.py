@@ -60,14 +60,22 @@ def normalize_path(path: str) -> str:
     return p
 
 
-def get_diff(repo: str, base: str, head: str,
+def get_diff(repo: str, base: str, head: str | None,
              source_roots: tuple[str, ...] = (),
              test_roots: tuple[str, ...] = ()) -> DiffResult:
-    """Compute classified changed regions between base and head."""
-    result = DiffResult(base=base, head=head)
+    """Compute classified changed regions between base and head.
+
+    head may be "WORKTREE" (or None): diff the base commit against the
+    uncommitted working tree (staged + unstaged changes). Untracked files
+    are not included (git limitation) — new files are simply not selected
+    against, which is safe because nothing depends on them yet.
+    """
+    worktree = head in (None, "", "WORKTREE")
+    range_spec = base if worktree else f"{base}..{head}"
+    result = DiffResult(base=base, head="WORKTREE" if worktree else head)
 
     # name-status: handles A/D/R/M (R lines look like: R100\told\tnew)
-    name_status = _git(repo, "diff", "--name-status", "-M", f"{base}..{head}")
+    name_status = _git(repo, "diff", "--name-status", "-M", range_spec)
     status_by_path: dict[str, tuple[str, str | None]] = {}
     for line in name_status.splitlines():
         if not line.strip():
@@ -83,7 +91,7 @@ def get_diff(repo: str, base: str, head: str,
             status_by_path[normalize_path(parts[1])] = (code[0], None)
 
     # unified=0 diff for changed line ranges (new-file side)
-    diff_text = _git(repo, "diff", "--unified=0", "-M", f"{base}..{head}")
+    diff_text = _git(repo, "diff", "--unified=0", "-M", range_spec)
     lines_by_path: dict[str, set[int]] = {}
     current_path: str | None = None
     for line in diff_text.splitlines():

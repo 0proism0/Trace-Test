@@ -11,7 +11,7 @@ from dataclasses import dataclass
 
 from tbs.diff.classify import FileKind
 from tbs.diff.git_diff import DiffResult, get_diff
-from tbs.diff.imports import git_show
+from tbs.diff.imports import source_at
 from tbs.diff.symbols import MODULE_SYMBOL, semantic_diff
 from tbs.store.db import SQLiteTraceStore
 
@@ -49,8 +49,8 @@ def diff_features(repo: str, diff: DiffResult) -> DiffFeatures:
             changed_symbols[c.path] = {"*"}          # whole file affected
             module_level = True
             continue
-        change = semantic_diff(git_show(repo, diff.base, c.path),
-                               git_show(repo, diff.head, c.path))
+        change = semantic_diff(source_at(repo, diff.base, c.path),
+                               source_at(repo, diff.head, c.path))
         if change.parse_error:
             changed_symbols[c.path] = {"*"}
             module_level = True

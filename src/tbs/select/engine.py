@@ -21,12 +21,13 @@ Falls back to Phase-1 file-level behavior when the snapshot predates v2
 
 from __future__ import annotations
 
+import hashlib
 import random
 from dataclasses import dataclass, field
 
 from tbs.diff.classify import FileKind
 from tbs.diff.git_diff import DiffResult
-from tbs.diff.imports import StaticIndex, build_static_index, git_show
+from tbs.diff.imports import StaticIndex, build_static_index, source_at
 from tbs.diff.symbols import MODULE_SYMBOL, semantic_diff
 from tbs.recorder.runner import TestTrace, env_fingerprint
 from tbs.store.db import SQLiteTraceStore
@@ -65,7 +66,8 @@ class _Ctx:
 
     def static_index(self) -> StaticIndex:
         if self._static_index is None:
-            self._static_index = build_static_index(self.repo, self.snapshot.commit)
+            self._static_index = build_static_index(
+                self.repo, self.snapshot.commit, store=self.store)
         return self._static_index
 
     def coverers_of_file(self, path: str) -> set[str]:
@@ -166,6 +168,11 @@ def select(diff: DiffResult, store: SQLiteTraceStore, repo: str,
             _select_modified(ctx, c, add, notes)
 
     # ---- R7: canaries ------------------------------------------------------
+    # deterministic by default: seed derived from the diff itself, so the
+    # same change always picks the same canaries (reproducible selections)
+    if seed is None:
+        payload = f"{diff.base}|{diff.head}|" + ",".join(sorted(diff.changed_paths))
+        seed = int.from_bytes(hashlib.sha256(payload.encode()).digest()[:4], "big")
     unselected = sorted(ctx.all_tests - set(selected))
     canaries: list[str] = []
     if unselected and canary_rate > 0:
@@ -215,8 +222,8 @@ def _select_modified(ctx: _Ctx, c, add, notes) -> None:
             add(ctx.all_tests, f"R5(v1): collection-time file changed ({c.path})")
         return
 
-    old_src = git_show(ctx.repo, ctx.diff.base, c.path)
-    new_src = git_show(ctx.repo, ctx.diff.head, c.path)
+    old_src = source_at(ctx.repo, ctx.diff.base, c.path)
+    new_src = source_at(ctx.repo, ctx.diff.head, c.path)
     change = semantic_diff(old_src, new_src)
 
     if change.parse_error:

@@ -49,7 +49,8 @@ def _cmd_record(args: argparse.Namespace) -> int:
     for i in range(args.repeat):
         print(f"recording traces in {args.repo} "
               f"(run {i + 1}/{args.repeat}) ...", file=sys.stderr)
-        record = run_and_record(args.repo, python=args.python or sys.executable)
+        record = run_and_record(args.repo, python=args.python or sys.executable,
+                                pytest_args=_pytest_args(args))
         store.put_snapshot(record)   # repeated runs merge by union (Phase 3)
     store.close()
     failed = [t for t in record.tests.values() if t.outcome != "passed"]
@@ -64,7 +65,8 @@ def _cmd_audit(args: argparse.Namespace) -> int:
     and record any false skips. This is the instrument that measures safety."""
     diff, sel = _resolve_selection(args)
     repo = Path(args.repo).resolve()
-    record = run_and_record(str(repo), python=args.python or sys.executable)
+    record = run_and_record(str(repo), python=args.python or sys.executable,
+                            pytest_args=_pytest_args(args))
     failures = {t.test_id for t in record.tests.values()
                 if t.outcome in ("failed", "error")}
 
@@ -249,11 +251,20 @@ def _cmd_replay(args: argparse.Namespace) -> int:
     return 1 if report.total_missed else 0
 
 
+def _pytest_args(args: argparse.Namespace) -> list[str] | None:
+    import shlex
+    raw = getattr(args, "pytest_args", None)
+    return shlex.split(raw) if raw else None
+
+
 def _base(range_arg: str) -> str:
     return range_arg.split("..")[0]
 
 
 def _head(range_arg: str) -> str:
+    """No '..' at all => working tree (uncommitted changes). 'main..' => HEAD."""
+    if ".." not in range_arg:
+        return "WORKTREE"
     parts = range_arg.split("..")
     return parts[-1] if parts[-1] else "HEAD"
 
@@ -277,6 +288,8 @@ def main(argv: list[str] | None = None) -> int:
                        help="record N times; traces merge by union, stability tracked")
     p_rec.add_argument("--python", default=None,
                        help="python interpreter for the target repo's venv")
+    p_rec.add_argument("--pytest-args", default=None,
+                       help="extra pytest args, e.g. '--pytest-args=\"-n 4\"' for xdist")
     p_rec.set_defaults(func=_cmd_record)
 
     p_audit = sub.add_parser("audit", help="full run vs selection: measure false skips")
@@ -286,6 +299,8 @@ def main(argv: list[str] | None = None) -> int:
     p_audit.add_argument("--seed", type=int, default=None)
     p_audit.add_argument("--python", default=None,
                          help="python interpreter for the target repo's venv")
+    p_audit.add_argument("--pytest-args", default=None,
+                         help="extra pytest args, e.g. '-n 4' for xdist")
     p_audit.set_defaults(func=_cmd_audit)
 
     p_train = sub.add_parser("train", help="train failure predictor on audit history")
@@ -294,7 +309,8 @@ def main(argv: list[str] | None = None) -> int:
 
     p_pred = sub.add_parser("predict",
                             help="shadow-mode ML ranking for BASE..HEAD")
-    p_pred.add_argument("range", help="git range, e.g. main..feature")
+    p_pred.add_argument("range", nargs="?", default="HEAD",
+                        help="git range, e.g. main..feature, or 'main' for worktree")
     add_common(p_pred)
     p_pred.add_argument("--top", type=int, default=15)
     p_pred.add_argument("--seed", type=int, default=42)
@@ -313,8 +329,10 @@ def main(argv: list[str] | None = None) -> int:
     p_stats.add_argument("--volatility", action="store_true")
     p_stats.set_defaults(func=_cmd_stats)
 
-    p_sel = sub.add_parser("select", help="print tests affected by BASE..HEAD")
-    p_sel.add_argument("range", help="git range, e.g. main..feature")
+    p_sel = sub.add_parser("select", help="print tests affected by BASE..HEAD "
+                           "(or just BASE for uncommitted changes; default HEAD)")
+    p_sel.add_argument("range", nargs="?", default="HEAD",
+                       help="git range, e.g. main..feature, or 'main' for worktree")
     add_common(p_sel)
     p_sel.add_argument("--explain", action="store_true", help="show per-test justification")
     p_sel.add_argument("--json", action="store_true")
@@ -323,7 +341,8 @@ def main(argv: list[str] | None = None) -> int:
     p_sel.set_defaults(func=_cmd_select)
 
     p_run = sub.add_parser("run", help="select + run affected tests")
-    p_run.add_argument("range", help="git range, e.g. main..feature")
+    p_run.add_argument("range", nargs="?", default="HEAD",
+                       help="git range, e.g. main..feature, or 'main' for worktree")
     add_common(p_run)
     p_run.add_argument("--canary-rate", type=float, default=0.05)
     p_run.add_argument("--seed", type=int, default=None)

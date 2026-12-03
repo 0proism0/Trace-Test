@@ -53,8 +53,13 @@ def _tracking_open(orig):
 
 
 def pytest_configure(config: pytest.Config) -> None:
-    global _repo
+    global _repo, _cov
     _repo = os.environ.get("TBS_REPO") or str(config.rootdir)
+    # ONE collector per worker, reused across tests. Measured on Flask
+    # (490 tests): per-test Coverage() construction cost ~7s of ~9s total
+    # overhead; tracing itself costs <1s. source= limits tracing to the repo.
+    _cov = coverage.Coverage(data_file=None, config_file=False, branch=False,
+                             source=[_repo])
     builtins.open = _tracking_open(_orig_builtins_open)
     io.open = _tracking_open(_orig_io_open)
 
@@ -66,14 +71,11 @@ def pytest_unconfigure(config: pytest.Config) -> None:
 
 @pytest.hookimpl(tryfirst=True)
 def pytest_runtest_setup(item: pytest.Item) -> None:
-    global _cov, _tracking
+    global _tracking
     _read_files.clear()
-    # source= restricts tracing to the repo: site-packages lines are never
-    # selected on (they're filtered out anyway), and tracing them per-test
-    # was measured at ~7x overhead on a real project vs ~1.2x with source=.
-    _cov = coverage.Coverage(data_file=None, config_file=False, branch=False,
-                             source=[_repo])
-    _cov.start()
+    if _cov is not None:
+        _cov.erase()    # clear previous test's data, keep the collector
+        _cov.start()
     _tracking = True
 
 
@@ -96,7 +98,7 @@ def pytest_runtest_teardown(item: pytest.Item) -> None:
     entry = _results.setdefault(item.nodeid, {"outcome": "passed", "duration_s": 0.0})
     entry["coverage"] = cov_map
     entry["file_deps"] = sorted(_read_files)
-    _cov = None
+    # NOTE: _cov stays alive — the collector is shared across tests
 
 
 @pytest.hookimpl
@@ -113,6 +115,9 @@ def pytest_runtest_logreport(report: pytest.TestReport) -> None:
 def pytest_sessionfinish(session: pytest.Session) -> None:
     report_file = os.environ.get("TBS_REPORT_FILE")
     if report_file:
-        Path(report_file).parent.mkdir(parents=True, exist_ok=True)
-        with open(report_file, "w") as f:
+        # pytest-xdist: every worker writes its OWN part file (per-pid);
+        # the runner merges them. A single shared file would lose tests.
+        part_file = f"{report_file}.{os.getpid()}"
+        Path(part_file).parent.mkdir(parents=True, exist_ok=True)
+        with open(part_file, "w") as f:
             json.dump(_results, f)

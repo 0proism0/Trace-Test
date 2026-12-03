@@ -14,6 +14,7 @@ from __future__ import annotations
 import ast
 import subprocess
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from tbs.diff.symbols import MODULE_SYMBOL, line_to_symbol
 
@@ -24,6 +25,14 @@ def git_show(repo: str, commit: str, path: str) -> str | None:
         capture_output=True, text=True,
     )
     return proc.stdout if proc.returncode == 0 else None
+
+
+def source_at(repo: str, ref: str | None, path: str) -> str | None:
+    """Source of `path` at `ref` — or the working tree when ref is WORKTREE/None."""
+    if ref in (None, "", "WORKTREE"):
+        p = Path(repo) / path
+        return p.read_text() if p.exists() else None
+    return git_show(repo, ref, path)
 
 
 def list_py_files(repo: str, commit: str) -> list[str]:
@@ -134,7 +143,28 @@ def _extract_names_and_imports(source: str, path: str,
     return names, imported_files
 
 
-def build_static_index(repo: str, commit: str) -> StaticIndex:
+# per-process memo + optional DB cache (Fix 2): the index is a pure
+# function of (repo, commit), so it is computed at most once per commit.
+_INDEX_CACHE: dict[tuple[str, str], "StaticIndex"] = {}
+
+
+def build_static_index(repo: str, commit: str, store=None) -> StaticIndex:
+    key = (str(Path(repo).resolve()), commit)
+    if key in _INDEX_CACHE:
+        return _INDEX_CACHE[key]
+    if store is not None:
+        cached = store.get_cached_index(commit)
+        if cached is not None:
+            index = StaticIndex(
+                commit=commit,
+                py_files=cached["py_files"],
+                references={n: {(f, s) for f, s in pairs}
+                            for n, pairs in cached["references"].items()},
+                imports={f: set(v) for f, v in cached["imports"].items()},
+            )
+            _INDEX_CACHE[key] = index
+            return index
+
     py_files = list_py_files(repo, commit)
     py_set = set(py_files)
     index = StaticIndex(commit=commit, py_files=py_files)
@@ -147,4 +177,13 @@ def build_static_index(repo: str, commit: str) -> StaticIndex:
         for n, syms in names.items():
             index.references.setdefault(n, set()).update(
                 (path, s) for s in syms)
+
+    if store is not None:
+        store.put_cached_index(commit, {
+            "py_files": py_files,
+            "references": {n: sorted([list(p) for p in pairs])
+                           for n, pairs in index.references.items()},
+            "imports": {f: sorted(v) for f, v in index.imports.items()},
+        })
+    _INDEX_CACHE[key] = index
     return index

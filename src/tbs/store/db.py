@@ -262,6 +262,19 @@ class SQLiteTraceStore(TraceStore):
         ).fetchone()
         return row[0], row[1]
 
+    def get_cached_index(self, commit: str) -> dict | None:
+        row = self.con.execute(
+            "SELECT payload FROM index_cache WHERE commit_hash = ?", (commit,)
+        ).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def put_cached_index(self, commit: str, payload: dict) -> None:
+        with self.con:
+            self.con.execute(
+                "INSERT OR REPLACE INTO index_cache VALUES (?, ?)",
+                (commit, json.dumps(payload)),
+            )
+
     def close(self) -> None:
         self.con.close()
 

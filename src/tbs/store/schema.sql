@@ -39,6 +39,13 @@ CREATE TABLE IF NOT EXISTS test_stability (
     PRIMARY KEY (commit_hash, test_id)
 );
 
+-- static reference index cache: building it reads every .py file via git
+-- show, so it is computed once per commit and reused across selections.
+CREATE TABLE IF NOT EXISTS index_cache (
+    commit_hash TEXT PRIMARY KEY,
+    payload     TEXT NOT NULL           -- JSON-serialized StaticIndex
+);
+
 -- v3 (Phase 3): audit results — the false-skip measurement instrument.
 CREATE TABLE IF NOT EXISTS audit_log (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,

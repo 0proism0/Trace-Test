@@ -27,6 +27,9 @@ tbs record                      # once, on main (re-run after merges)
 tbs select main..my-branch      # what would run?
 tbs select main..my-branch --explain   # ...and why
 tbs run main..my-branch         # run just those
+tbs run main                    # uncommitted changes (working tree)
+tbs run                         # uncommitted changes vs HEAD
+tbs record --pytest-args="-n 4"  # parallel recording (pytest-xdist)
 ```
 
 ## Development
