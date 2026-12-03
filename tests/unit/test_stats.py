@@ -1,0 +1,39 @@
+import math
+
+from tbs.report.stats import clopper_pearson_upper, format_risk
+
+
+def test_zero_trials_returns_none():
+    assert clopper_pearson_upper(0, 0) is None
+
+
+def test_zero_misses_rule_of_three():
+    # 0 misses in n trials: upper bound = 1 - 0.05^(1/n) ≈ 3/n
+    bound = clopper_pearson_upper(0, 1000)
+    assert bound is not None
+    assert math.isclose(bound, 1 - 0.05 ** (1 / 1000), rel_tol=1e-9)
+    assert bound < 0.005
+    # ~3000 clean audits needed for the <= 0.1% claim
+    assert clopper_pearson_upper(0, 3000) <= 0.00101
+
+
+def test_bound_increases_with_misses():
+    b0 = clopper_pearson_upper(0, 100)
+    b1 = clopper_pearson_upper(1, 100)
+    b5 = clopper_pearson_upper(5, 100)
+    assert b0 < b1 < b5 < 1.0
+
+
+def test_bound_sanity_vs_observed_rate():
+    # upper bound must exceed the observed rate
+    for misses, trials in [(1, 20), (3, 50), (10, 100)]:
+        assert clopper_pearson_upper(misses, trials) > misses / trials
+
+
+def test_format_risk_no_audits():
+    assert "no audits" in format_risk(0, 0)
+
+
+def test_format_risk_with_data():
+    s = format_risk(15, 0)
+    assert "0 false skip" in s and "15 audit" in s

@@ -25,3 +25,28 @@ CREATE TABLE IF NOT EXISTS outcomes (
     recorded_at REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_outcomes_test ON outcomes(test_id);
+
+-- v3 (Phase 3): trace stability across repeated recordings of one commit.
+-- Jaccard stability of a test's symbol set = intersection_count / union_count.
+CREATE TABLE IF NOT EXISTS test_stability (
+    commit_hash       TEXT NOT NULL,
+    test_id           TEXT NOT NULL,
+    runs              INTEGER NOT NULL,
+    union_count       INTEGER NOT NULL,
+    intersection_count INTEGER NOT NULL,
+    union_json        TEXT NOT NULL,    -- [[file, symbol], ...] union across runs
+    inter_json        TEXT NOT NULL,    -- intersection across runs
+    PRIMARY KEY (commit_hash, test_id)
+);
+
+-- v3 (Phase 3): audit results — the false-skip measurement instrument.
+CREATE TABLE IF NOT EXISTS audit_log (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    commit_hash     TEXT NOT NULL,
+    range_desc      TEXT NOT NULL,
+    full_run        INTEGER NOT NULL,   -- 1 if selector fell back to full run
+    selected_count  INTEGER NOT NULL,
+    failure_count   INTEGER NOT NULL,
+    missed_json     TEXT NOT NULL,      -- JSON list of false skips (should be [])
+    recorded_at     REAL NOT NULL
+);

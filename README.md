@@ -47,6 +47,18 @@ would miss any known failure. It must always pass.
       dependency tracking ([retro](docs/phase2-retro.md)): 55% fewer selected
       tests than Phase 1, comment-only diffs select nothing, still 15/15
       planted regressions caught
-- [ ] Phase 3 — flakiness & trace-stability handling
+- [x] Phase 3 — flakiness & trace-stability handling ([retro](docs/phase3-retro.md)):
+      union traces, Jaccard volatility tracking, DeFlaker-style quarantine,
+      `tbs audit` + Clopper-Pearson risk bound. Key finding: all 11 initial
+      "false skips" were flaky-test label noise, not selector errors
+      ([analysis](docs/trace-stability.md))
 - [ ] Phase 4 — ML predictive selection
 - [ ] Phase 5 — scale (Postgres, incremental traces)
+
+## Phase 3 commands
+
+```bash
+tbs record --repeat 5     # union traces + stability measurement
+tbs audit main..branch    # full run vs selection: record false skips
+tbs stats                 # risk bound, flaky quarantine, trace volatility
+```

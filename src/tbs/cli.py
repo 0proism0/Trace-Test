@@ -10,6 +10,7 @@ from pathlib import Path
 
 from tbs.diff.git_diff import get_diff
 from tbs.recorder.runner import run_and_record
+from tbs.report.stats import format_risk
 from tbs.select.engine import select as run_select
 from tbs.store.db import SQLiteTraceStore
 
@@ -40,14 +41,94 @@ def _cmd_diff(args: argparse.Namespace) -> int:
 
 
 def _cmd_record(args: argparse.Namespace) -> int:
-    print(f"recording traces in {args.repo} ...", file=sys.stderr)
-    record = run_and_record(args.repo, python=sys.executable)
     store = _store(args.repo)
-    store.put_snapshot(record)
+    for i in range(args.repeat):
+        print(f"recording traces in {args.repo} "
+              f"(run {i + 1}/{args.repeat}) ...", file=sys.stderr)
+        record = run_and_record(args.repo, python=sys.executable)
+        store.put_snapshot(record)   # repeated runs merge by union (Phase 3)
     store.close()
     failed = [t for t in record.tests.values() if t.outcome != "passed"]
     print(f"recorded {len(record.tests)} tests at {record.commit[:8]} "
-          f"({record.duration_ms_total} ms, {len(failed)} non-passing)", file=sys.stderr)
+          f"({record.duration_ms_total} ms last run, {len(failed)} non-passing)",
+          file=sys.stderr)
+    return 0
+
+
+def _cmd_audit(args: argparse.Namespace) -> int:
+    """Run the FULL suite, compare against what the selector would have picked,
+    and record any false skips. This is the instrument that measures safety."""
+    diff, sel = _resolve_selection(args)
+    repo = Path(args.repo).resolve()
+    record = run_and_record(str(repo), python=sys.executable)
+    failures = {t.test_id for t in record.tests.values()
+                if t.outcome in ("failed", "error")}
+
+    store = _store(args.repo)
+    # DeFlaker rule: a failure of a QUARANTINED-FLAKY test that was not
+    # trace-relevant to this change is label noise, not a missed regression —
+    # no selector could 'catch' a random failure. Tracked separately.
+    flaky_set = {tid for tid, _, _ in store.flaky_tests()}
+    raw_missed = sorted(failures - set(sel.tests)) if not sel.full_run else []
+    missed = [m for m in raw_missed if m not in flaky_set]
+    flaky_missed = [m for m in raw_missed if m in flaky_set]
+
+    store.put_outcomes(record.commit, {
+        t.test_id: (t.outcome, t.duration_ms) for t in record.tests.values()
+    })
+    store.put_audit(record.commit, args.range, sel.full_run,
+                    len(sel.tests), len(failures), missed, flaky_missed)
+    n_audits, total_missed = store.audit_summary()
+    store.close()
+
+    print(f"audit {args.range}: {len(failures)} failure(s), "
+          f"selector picked {len(sel.tests)} test(s), "
+          f"{'FULL RUN (safe)' if sel.full_run else f'{len(missed)} MISSED'}",
+          file=sys.stderr)
+    for m in missed:
+        print(f"  FALSE SKIP: {m}", file=sys.stderr)
+    for m in flaky_missed:
+        print(f"  flaky-fail (excluded): {m}", file=sys.stderr)
+    print(format_risk(n_audits, total_missed), file=sys.stderr)
+    return 1 if missed else 0
+
+
+def _cmd_stats(args: argparse.Namespace) -> int:
+    store = _store(args.repo)
+    out = []
+
+    if args.risk or not any([args.risk, args.flaky, args.volatility]):
+        n, m = store.audit_summary()
+        out.append(format_risk(n, m))
+
+    if args.flaky or not any([args.risk, args.flaky, args.volatility]):
+        flaky = store.flaky_tests()
+        if flaky:
+            out.append(f"flaky tests ({len(flaky)}) — pass AND fail at the same commit:")
+            for tid, p, f in flaky:
+                out.append(f"  {tid}  ({p} pass / {f} fail)  [QUARANTINED]")
+        else:
+            out.append("flaky tests: none detected (need >= 2 runs per commit)")
+
+    if args.volatility or not any([args.risk, args.flaky, args.volatility]):
+        head = subprocess.run(["git", "-C", args.repo, "rev-parse", "HEAD"],
+                              capture_output=True, text=True).stdout.strip()
+        snap = store.nearest_snapshot(args.repo, head)
+        if snap:
+            vol = store.volatility(snap.commit)
+            multi = [(t, r, j) for t, r, j in vol if r > 1]
+            if multi:
+                unstable = [(t, r, j) for t, r, j in multi if j < 0.9]
+                out.append(f"trace stability at {snap.commit[:8]}: "
+                           f"{len(multi)} test(s) with >1 run, "
+                           f"{len(unstable)} volatile (Jaccard < 0.9):")
+                for tid, r, j in unstable[:20]:
+                    out.append(f"  {tid}  runs={r} jaccard={j:.3f}")
+            else:
+                out.append("trace stability: only single-run data "
+                           "(use `tbs record --repeat 5`)")
+    store.close()
+    print("\n".join(out))
     return 0
 
 
@@ -134,7 +215,23 @@ def main(argv: list[str] | None = None) -> int:
 
     p_rec = sub.add_parser("record", help="run full suite with per-test coverage, store traces")
     add_common(p_rec)
+    p_rec.add_argument("--repeat", type=int, default=1,
+                       help="record N times; traces merge by union, stability tracked")
     p_rec.set_defaults(func=_cmd_record)
+
+    p_audit = sub.add_parser("audit", help="full run vs selection: measure false skips")
+    p_audit.add_argument("range", help="git range, e.g. main..feature")
+    add_common(p_audit)
+    p_audit.add_argument("--canary-rate", type=float, default=0.05)
+    p_audit.add_argument("--seed", type=int, default=None)
+    p_audit.set_defaults(func=_cmd_audit)
+
+    p_stats = sub.add_parser("stats", help="risk bound, flaky tests, trace stability")
+    add_common(p_stats)
+    p_stats.add_argument("--risk", action="store_true")
+    p_stats.add_argument("--flaky", action="store_true")
+    p_stats.add_argument("--volatility", action="store_true")
+    p_stats.set_defaults(func=_cmd_stats)
 
     p_sel = sub.add_parser("select", help="print tests affected by BASE..HEAD")
     p_sel.add_argument("range", help="git range, e.g. main..feature")

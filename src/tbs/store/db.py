@@ -41,8 +41,36 @@ class SQLiteTraceStore(TraceStore):
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.con = sqlite3.connect(self.path)
         self.con.executescript(_SCHEMA)
+        self._migrate()
+
+    def _migrate(self) -> None:
+        """Add columns introduced after v1 to pre-existing databases."""
+        cols = {r[1] for r in self.con.execute("PRAGMA table_info(test_stability)")}
+        with self.con:
+            if "union_json" not in cols:
+                self.con.execute(
+                    "ALTER TABLE test_stability ADD COLUMN union_json TEXT NOT NULL DEFAULT '[]'")
+            if "inter_json" not in cols:
+                self.con.execute(
+                    "ALTER TABLE test_stability ADD COLUMN inter_json TEXT NOT NULL DEFAULT '[]'")
+        acols = {r[1] for r in self.con.execute("PRAGMA table_info(audit_log)")}
+        with self.con:
+            if "flaky_missed_json" not in acols:
+                self.con.execute(
+                    "ALTER TABLE audit_log ADD COLUMN flaky_missed_json TEXT NOT NULL DEFAULT '[]'")
 
     def put_snapshot(self, record: TraceRecord) -> None:
+        """Store a snapshot. If one already exists for this commit, MERGE by
+        union (Phase 3): the stored trace is the union of all recording runs,
+        which can only over-select — safe by construction. Per-test stability
+        (Jaccard across runs) is tracked in test_stability."""
+        existing = self.get_snapshot(record.commit)
+        with self.con:
+            # stability first: it must see THIS run's raw symbol sets
+            # (_union_records mutates the record in place)
+            self._update_stability(record)
+        if existing is not None:
+            record = _union_records(existing, record)
         with self.con:
             self.con.execute(
                 "INSERT OR REPLACE INTO snapshots VALUES (?, ?, ?, ?, ?)",
@@ -58,6 +86,7 @@ class SQLiteTraceStore(TraceStore):
                     for fpath, lines in t.coverage.items()
                 ],
             )
+            # outcomes are append-only history (one row per run) — never merged
             self.con.executemany(
                 "INSERT INTO outcomes VALUES (?, ?, ?, ?, ?)",
                 [
@@ -65,6 +94,38 @@ class SQLiteTraceStore(TraceStore):
                     for t in record.tests.values()
                 ],
             )
+
+    def _update_stability(self, record: TraceRecord) -> None:
+        """Track symbol-set Jaccard across runs of the same commit."""
+        for t in record.tests.values():
+            symset = {(f, s) for f, syms in t.symbols.items() for s in syms}
+            row = self.con.execute(
+                "SELECT runs, union_count, intersection_count, union_json, inter_json "
+                "FROM test_stability WHERE commit_hash = ? AND test_id = ?",
+                (record.commit, t.test_id),
+            ).fetchone() if self._has_stability_sets() else None
+            if row is None:
+                self.con.execute(
+                    "INSERT OR REPLACE INTO test_stability "
+                    "(commit_hash, test_id, runs, union_count, intersection_count, "
+                    " union_json, inter_json) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (record.commit, t.test_id, 1, len(symset), len(symset),
+                     json.dumps(sorted(map(list, symset))),
+                     json.dumps(sorted(map(list, symset)))),
+                )
+            else:
+                runs, _, _, uj, ij = row
+                union = {tuple(x) for x in json.loads(uj)} | symset
+                inter = {tuple(x) for x in json.loads(ij)} & symset
+                self.con.execute(
+                    "UPDATE test_stability SET runs = ?, union_count = ?, "
+                    "intersection_count = ?, union_json = ?, inter_json = ? "
+                    "WHERE commit_hash = ? AND test_id = ?",
+                    (runs + 1, len(union), len(inter),
+                     json.dumps(sorted(map(list, union))),
+                     json.dumps(sorted(map(list, inter))),
+                     record.commit, t.test_id),
+                )
 
     def get_snapshot(self, commit: str) -> TraceRecord | None:
         row = self.con.execute(
@@ -123,5 +184,83 @@ class SQLiteTraceStore(TraceStore):
         ).fetchall()
         return {r[0] for r in rows}
 
+    # ---- Phase 3: flakiness, stability, audit ----
+
+    def _has_stability_sets(self) -> bool:
+        cols = {r[1] for r in self.con.execute("PRAGMA table_info(test_stability)")}
+        return "union_json" in cols
+
+    def flaky_tests(self, commit: str | None = None) -> list[tuple[str, int, int]]:
+        """(test_id, passes, failures) for tests with BOTH pass and fail
+        outcomes at the same commit — DeFlaker-style: same code, different
+        result = flaky."""
+        q = """
+            SELECT test_id,
+                   SUM(outcome = 'passed') AS p,
+                   SUM(outcome IN ('failed','error')) AS f
+            FROM outcomes {where}
+            GROUP BY commit_hash, test_id
+            HAVING p > 0 AND f > 0
+        """.format(where="WHERE commit_hash = ?" if commit else "")
+        rows = self.con.execute(q, (commit,) if commit else ()).fetchall()
+        agg: dict[str, list[int]] = {}
+        for tid, p, f in rows:
+            a = agg.setdefault(tid, [0, 0])
+            a[0] += p
+            a[1] += f
+        return sorted((tid, p, f) for tid, (p, f) in agg.items())
+
+    def volatility(self, commit: str) -> list[tuple[str, int, float]]:
+        """(test_id, runs, jaccard) sorted by ascending stability."""
+        rows = self.con.execute(
+            "SELECT test_id, runs, union_count, intersection_count "
+            "FROM test_stability WHERE commit_hash = ?", (commit,),
+        ).fetchall()
+        out = [
+            (tid, runs, (inter / union) if union else 1.0)
+            for tid, runs, union, inter in rows
+        ]
+        return sorted(out, key=lambda x: x[2])
+
+    def put_audit(self, commit: str, range_desc: str, full_run: bool,
+                  selected_count: int, failure_count: int, missed: list[str],
+                  flaky_missed: list[str] | None = None) -> None:
+        with self.con:
+            self.con.execute(
+                "INSERT INTO audit_log (commit_hash, range_desc, full_run, "
+                "selected_count, failure_count, missed_json, flaky_missed_json, "
+                "recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (commit, range_desc, int(full_run), selected_count,
+                 failure_count, json.dumps(sorted(missed)),
+                 json.dumps(sorted(flaky_missed or [])), time.time()),
+            )
+
+    def audit_summary(self) -> tuple[int, int]:
+        """(number of audits, total missed tests)."""
+        row = self.con.execute(
+            "SELECT COUNT(*), COALESCE(SUM(json_array_length(missed_json)), 0) "
+            "FROM audit_log WHERE full_run = 0"
+        ).fetchone()
+        return row[0], row[1]
+
     def close(self) -> None:
         self.con.close()
+
+
+def _union_records(old: TraceRecord, new: TraceRecord) -> TraceRecord:
+    """Merge two recordings of the same commit by set union (safe direction)."""
+    merged = new
+    for tid, t in new.tests.items():
+        if tid not in old.tests:
+            continue
+        o = old.tests[tid]
+        for f, lines in o.coverage.items():
+            t.coverage[f] = sorted(set(t.coverage.get(f, [])) | set(lines))
+        for f, syms in o.symbols.items():
+            t.symbols[f] = sorted(set(t.symbols.get(f, [])) | set(syms))
+        t.file_deps = sorted(set(t.file_deps) | set(o.file_deps))
+        t.duration_ms = max(t.duration_ms, o.duration_ms)
+    for tid, o in old.tests.items():
+        if tid not in merged.tests:
+            merged.tests[tid] = o
+    return merged
