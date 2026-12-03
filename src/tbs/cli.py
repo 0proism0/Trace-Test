@@ -9,6 +9,7 @@ import sys
 from pathlib import Path
 
 from tbs.diff.git_diff import get_diff
+from tbs.predict.replay import format_report, replay
 from tbs.recorder.runner import run_and_record
 from tbs.report.stats import format_risk
 from tbs.select.engine import select as run_select
@@ -199,6 +200,14 @@ def _cmd_run(args: argparse.Namespace) -> int:
     return proc.returncode
 
 
+def _cmd_replay(args: argparse.Namespace) -> int:
+    store = _store(args.repo)
+    report = replay(store, repo=str(Path(args.repo).resolve()), seed=args.seed)
+    store.close()
+    print(format_report(report))
+    return 1 if report.total_missed else 0
+
+
 def _base(range_arg: str) -> str:
     return range_arg.split("..")[0]
 
@@ -237,6 +246,12 @@ def main(argv: list[str] | None = None) -> int:
     p_audit.add_argument("--python", default=None,
                          help="python interpreter for the target repo's venv")
     p_audit.set_defaults(func=_cmd_audit)
+
+    p_replay = sub.add_parser("replay",
+                              help="re-run current policy over audited history")
+    add_common(p_replay)
+    p_replay.add_argument("--seed", type=int, default=42)
+    p_replay.set_defaults(func=_cmd_replay)
 
     p_stats = sub.add_parser("stats", help="risk bound, flaky tests, trace stability")
     add_common(p_stats)
