@@ -1,0 +1,177 @@
+"""Feature extraction for the failure predictor (PLAN §4.2).
+
+One feature vector per (change, test) pair, computable entirely from the
+trace store + git diff — no test execution needed at prediction time.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+
+from tbs.diff.classify import FileKind
+from tbs.diff.git_diff import DiffResult, get_diff
+from tbs.diff.imports import git_show
+from tbs.diff.symbols import MODULE_SYMBOL, semantic_diff
+from tbs.store.db import SQLiteTraceStore
+
+FEATURE_NAMES = [
+    "symbol_overlap",        # test executes a changed symbol (strongest signal)
+    "file_overlap",          # test covers a changed file at all
+    "overlap_symbol_count",  # log1p of # changed symbols the test executes
+    "module_level_changed",  # import-time code changed in any changed file
+    "config_or_data_change",  # non-code file in the diff
+    "delete_or_rename",      # diff deletes/renames anything
+    "lines_changed",         # log1p of total changed lines
+    "hist_fail_rate",        # test's historical failure rate (all outcomes)
+    "is_flaky",              # quarantined-flaky test
+    "same_file_test",        # the test file itself changed
+]
+
+
+@dataclass
+class DiffFeatures:
+    """Per-diff aggregates, computed once and shared across all tests."""
+    changed_symbols: dict[str, set[str]]     # file -> changed symbol qualnames
+    changed_files: set[str]
+    module_level_changed: bool
+    config_or_data: bool
+    delete_or_rename: bool
+    lines_changed: int
+    changed_test_files: set[str]
+
+
+def diff_features(repo: str, diff: DiffResult) -> DiffFeatures:
+    changed_symbols: dict[str, set[str]] = {}
+    module_level = False
+    for c in diff.by_kind(FileKind.CODE):
+        if c.status in {"D", "R"}:
+            changed_symbols[c.path] = {"*"}          # whole file affected
+            module_level = True
+            continue
+        change = semantic_diff(git_show(repo, diff.base, c.path),
+                               git_show(repo, diff.head, c.path))
+        if change.parse_error:
+            changed_symbols[c.path] = {"*"}
+            module_level = True
+            continue
+        syms = change.changed_symbols | change.added
+        if syms:
+            changed_symbols[c.path] = syms
+        if change.module_level_changed:
+            module_level = True
+    return DiffFeatures(
+        changed_symbols=changed_symbols,
+        changed_files={c.path for c in diff.changes},
+        module_level_changed=module_level,
+        config_or_data=any(c.kind in (FileKind.CONFIG, FileKind.DATA,
+                                      FileKind.UNKNOWN) for c in diff.changes),
+        delete_or_rename=any(c.is_delete_or_rename for c in diff.changes),
+        lines_changed=sum(len(c.added_lines) for c in diff.changes),
+        changed_test_files={c.path for c in diff.by_kind(FileKind.TEST_CODE)},
+    )
+
+
+class FeatureExtractor:
+    def __init__(self, store: SQLiteTraceStore, repo: str, diff: DiffResult):
+        self.repo = repo
+        self.diff = diff
+        self.df = diff_features(repo, diff)
+        self.snapshot = store.nearest_snapshot(repo, diff.base)
+        # per-test history aggregates
+        self.fail_counts: dict[str, tuple[int, int]] = {}
+        for tid, total, fails in store.con.execute(
+            "SELECT test_id, COUNT(*), SUM(outcome IN ('failed','error')) "
+            "FROM outcomes GROUP BY test_id"
+        ):
+            self.fail_counts[tid] = (total, fails or 0)
+        self.flaky = {t for t, _, _ in store.flaky_tests()}
+        self.jaccard = {t: j for t, _, j in
+                        store.volatility(self.snapshot.commit)} \
+            if self.snapshot else {}
+
+    def features_for(self, test_id: str) -> list[float]:
+        df = self.df
+        snap_test = self.snapshot.tests.get(test_id) if self.snapshot else None
+
+        overlap_symbols: set[str] = set()
+        file_overlap = False
+        if snap_test:
+            for f, syms in df.changed_symbols.items():
+                if f in snap_test.coverage:
+                    file_overlap = True
+                if "*" in syms:
+                    if f in snap_test.coverage:
+                        overlap_symbols.add(f"{f}:*")
+                else:
+                    overlap_symbols |= set(snap_test.symbols.get(f, [])) & syms
+        elif df.changed_files & set():  # pragma: no cover - defensive
+            pass
+
+        total, fails = self.fail_counts.get(test_id, (0, 0))
+        test_file = test_id.split("::")[0]
+        return [
+            1.0 if overlap_symbols or (snap_test and df.module_level_changed
+                                       and file_overlap) else 0.0,
+            1.0 if file_overlap else 0.0,
+            math.log1p(len(overlap_symbols)),
+            1.0 if df.module_level_changed else 0.0,
+            1.0 if df.config_or_data else 0.0,
+            1.0 if df.delete_or_rename else 0.0,
+            math.log1p(df.lines_changed),
+            (fails / total) if total else 0.0,
+            1.0 if test_id in self.flaky else 0.0,
+            1.0 if test_file in df.changed_test_files else 0.0,
+        ]
+
+    def all_test_ids(self) -> list[str]:
+        return sorted(self.snapshot.tests) if self.snapshot else []
+
+
+def build_dataset(store: SQLiteTraceStore, repo: str,
+                  exclude_flaky_labels: bool = True
+                  ) -> tuple[list[list[float]], list[int], list[tuple[str, str]]]:
+    """(X, y, meta) from every audited range. meta = (range, test_id).
+
+    Label-noise handling (PLAN §4.4 pitfall 2): pairs where a quarantined
+    flaky test failed are DROPPED (its failure carries no signal).
+    """
+    X: list[list[float]] = []
+    y: list[int] = []
+    meta: list[tuple[str, str]] = []
+    flaky = {t for t, _, _ in store.flaky_tests()}
+
+    audits = store.con.execute(
+        "SELECT commit_hash, range_desc FROM audit_log ORDER BY recorded_at"
+    ).fetchall()
+    for commit, range_desc in audits:
+        base = range_desc.split("..")[0]
+        head = range_desc.split("..")[-1] or "HEAD"
+        try:
+            diff = get_diff(repo, base, head)
+        except Exception:
+            continue
+        extractor = FeatureExtractor(store, repo, diff)
+        if extractor.snapshot is None:
+            continue
+        outcomes: dict[str, str] = {}
+        for tid, outcome in store.con.execute(
+            "SELECT test_id, outcome FROM outcomes WHERE commit_hash = ? "
+            "ORDER BY recorded_at", (commit,)
+        ):
+            outcomes[tid] = outcome
+        if not outcomes:
+            continue
+        baseline = store.failing_tests_at(base, repo=repo)
+        for tid in extractor.all_test_ids():
+            if tid not in outcomes:
+                continue
+            failed = outcomes[tid] in ("failed", "error")
+            if failed and (tid in flaky or tid in baseline):
+                if exclude_flaky_labels and tid in flaky:
+                    continue          # label noise: drop entirely
+                failed = False        # pre-existing: not this change's fault
+            X.append(extractor.features_for(tid))
+            y.append(1 if failed else 0)
+            meta.append((range_desc, tid))
+    return X, y, meta

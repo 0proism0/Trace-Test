@@ -58,7 +58,11 @@ would miss any known failure. It must always pass.
       loop caught a true false skip (config-dict-key change) on its first
       real run ([full report](docs/real-project-flask.md),
       [setup script](scripts/setup_flask_testbed.sh))
-- [ ] Phase 4 — ML predictive selection
+- [x] Phase 4 (bootstrap) — ML failure prediction in **shadow mode**
+      ([report](docs/phase4-bootstrap.md)): mutation-testing data generator,
+      10-feature extractor, pure-python logistic regression with walk-forward
+      evaluation (100% recall @ 24.7% selection on held-out mutations),
+      `tbs train` / `tbs predict`. ML ranks; it never decides.
 - [ ] Phase 5 — scale (Postgres, incremental traces)
 
 ## Phase 3 commands

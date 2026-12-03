@@ -9,7 +9,10 @@ import sys
 from pathlib import Path
 
 from tbs.diff.git_diff import get_diff
+from tbs.predict.features import FeatureExtractor
+from tbs.predict.model import LogisticModel  # noqa: F401 (re-export for scripts)
 from tbs.predict.replay import format_report, replay
+from tbs.predict.train import load_model, train
 from tbs.recorder.runner import run_and_record
 from tbs.report.stats import format_risk
 from tbs.select.engine import select as run_select
@@ -200,6 +203,44 @@ def _cmd_run(args: argparse.Namespace) -> int:
     return proc.returncode
 
 
+def _cmd_train(args: argparse.Namespace) -> int:
+    store = _store(args.repo)
+    model_path = Path(args.repo).resolve() / ".tbs" / "model.json"
+    print(train(store, str(Path(args.repo).resolve()), model_path))
+    store.close()
+    return 0
+
+
+def _cmd_predict(args: argparse.Namespace) -> int:
+    """SHADOW MODE (PLAN §4.7): the model ranks tests by failure probability
+    but the deterministic selector still decides what runs."""
+    repo = str(Path(args.repo).resolve())
+    model = load_model(Path(repo) / ".tbs" / "model.json")
+    if model is None:
+        print("no model — run `tbs train` first", file=sys.stderr)
+        return 1
+    diff = get_diff(repo=repo, base=_base(args.range), head=_head(args.range))
+    store = _store(args.repo)
+    sel = run_select(diff, store, repo=repo, canary_rate=0.0, seed=args.seed)
+    extractor = FeatureExtractor(store, repo, diff)
+    store.close()
+    if extractor.snapshot is None:
+        print("no snapshot -> full run", file=sys.stderr)
+        return 0
+    scored = sorted(
+        ((model.predict_proba(extractor.features_for(t)), t)
+         for t in extractor.all_test_ids()),
+        reverse=True,
+    )
+    det = set(sel.tests)
+    print(f"{'P(fail)':>8}  {'det-sel':>7}  test")
+    for p, t in scored[:args.top]:
+        print(f"{p:>8.4f}  {'YES' if t in det else '-':>7}  {t}")
+    print(f"\nshadow mode: {len(det)} deterministically selected; "
+          f"model ranks but does not decide (PLAN §4.7)", file=sys.stderr)
+    return 0
+
+
 def _cmd_replay(args: argparse.Namespace) -> int:
     store = _store(args.repo)
     report = replay(store, repo=str(Path(args.repo).resolve()), seed=args.seed)
@@ -246,6 +287,18 @@ def main(argv: list[str] | None = None) -> int:
     p_audit.add_argument("--python", default=None,
                          help="python interpreter for the target repo's venv")
     p_audit.set_defaults(func=_cmd_audit)
+
+    p_train = sub.add_parser("train", help="train failure predictor on audit history")
+    add_common(p_train)
+    p_train.set_defaults(func=_cmd_train)
+
+    p_pred = sub.add_parser("predict",
+                            help="shadow-mode ML ranking for BASE..HEAD")
+    p_pred.add_argument("range", help="git range, e.g. main..feature")
+    add_common(p_pred)
+    p_pred.add_argument("--top", type=int, default=15)
+    p_pred.add_argument("--seed", type=int, default=42)
+    p_pred.set_defaults(func=_cmd_predict)
 
     p_replay = sub.add_parser("replay",
                               help="re-run current policy over audited history")
