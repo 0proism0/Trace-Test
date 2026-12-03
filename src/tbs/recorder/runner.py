@@ -1,0 +1,169 @@
+"""Run a test suite under per-test coverage and produce a trace record."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import platform
+import subprocess
+import sys
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from tbs.diff.symbols import line_to_symbol
+
+SCHEMA_VERSION = 2
+
+
+@dataclass
+class TestTrace:
+    test_id: str                    # pytest nodeid (repo-relative)
+    outcome: str                    # passed | failed | error | skipped
+    duration_ms: int
+    coverage: dict[str, list[int]] = field(default_factory=dict)  # file -> sorted lines
+    symbols: dict[str, list[str]] = field(default_factory=dict)   # file -> symbol qualnames (v2)
+    file_deps: list[str] = field(default_factory=list)            # data/config files read (v2)
+
+
+@dataclass
+class TraceRecord:
+    schema_version: int
+    commit: str
+    recorded_at: float
+    env_fingerprint: str
+    duration_ms_total: int
+    tests: dict[str, TestTrace]
+
+    def to_json(self) -> str:
+        return json.dumps({
+            "schema_version": self.schema_version,
+            "commit": self.commit,
+            "recorded_at": self.recorded_at,
+            "env_fingerprint": self.env_fingerprint,
+            "duration_ms_total": self.duration_ms_total,
+            "tests": {
+                t.test_id: {
+                    "outcome": t.outcome,
+                    "duration_ms": t.duration_ms,
+                    "coverage": t.coverage,
+                    "symbols": t.symbols,
+                    "file_deps": t.file_deps,
+                }
+                for t in self.tests.values()
+            },
+        }, indent=1)
+
+    @staticmethod
+    def from_json(text: str) -> "TraceRecord":
+        d = json.loads(text)
+        tests = {
+            tid: TestTrace(
+                test_id=tid,
+                outcome=t["outcome"],
+                duration_ms=t["duration_ms"],
+                coverage=t["coverage"],
+                symbols=t.get("symbols", {}),          # v1 records: absent
+                file_deps=t.get("file_deps", []),      # v1 records: absent
+            )
+            for tid, t in d["tests"].items()
+        }
+        return TraceRecord(
+            schema_version=d["schema_version"],
+            commit=d["commit"],
+            recorded_at=d["recorded_at"],
+            env_fingerprint=d["env_fingerprint"],
+            duration_ms_total=d["duration_ms_total"],
+            tests=tests,
+        )
+
+
+def env_fingerprint(repo: str) -> str:
+    """Interpreter version + hash of dependency lockfiles (if present)."""
+    h = hashlib.sha256()
+    h.update(platform.python_version().encode())
+    for name in ("requirements.txt", "poetry.lock", "uv.lock", "Pipfile.lock", "pyproject.toml"):
+        p = Path(repo) / name
+        if p.exists():
+            h.update(p.read_bytes())
+    return f"py{platform.python_version()}+{h.hexdigest()[:12]}"
+
+
+def head_commit(repo: str) -> str:
+    out = subprocess.run(
+        ["git", "-C", repo, "rev-parse", "HEAD"],
+        check=True, capture_output=True, text=True,
+    )
+    return out.stdout.strip()
+
+
+def _load_report(report_file: Path) -> dict[str, TestTrace]:
+    """Load per-test outcomes, durations, coverage and file deps from the plugin."""
+    if not report_file.exists():
+        return {}
+    data = json.loads(report_file.read_text())
+    return {
+        nid: TestTrace(
+            test_id=nid,
+            outcome=e["outcome"],
+            duration_ms=int(e.get("duration_s", 0.0) * 1000),
+            coverage=e.get("coverage", {}),
+            file_deps=e.get("file_deps", []),
+        )
+        for nid, e in data.items()
+    }
+
+
+def _attach_symbols(tests: dict[str, TestTrace], repo: str) -> None:
+    """Map covered lines to enclosing symbols (line->symbol is a pure function
+    of the source at the recorded commit, so this adds zero runtime cost)."""
+    line_maps: dict[str, dict[int, str]] = {}
+    for trace in tests.values():
+        for fpath, lines in trace.coverage.items():
+            if not fpath.endswith(".py"):
+                continue
+            if fpath not in line_maps:
+                src_path = Path(repo) / fpath
+                line_maps[fpath] = (
+                    line_to_symbol(src_path.read_text()) if src_path.exists() else {}
+                )
+            lmap = line_maps[fpath]
+            trace.symbols[fpath] = sorted({lmap.get(line, "<module>") for line in lines})
+
+
+def run_and_record(repo: str, pytest_args: list[str] | None = None,
+                   python: str | None = None) -> TraceRecord:
+    """Run the full suite in `repo` under per-test coverage; return a TraceRecord."""
+    repo = str(Path(repo).resolve())
+    report_file = Path(repo) / ".tbs" / "recording.report.json"
+    report_file.parent.mkdir(exist_ok=True)
+    report_file.unlink(missing_ok=True)
+
+    env = dict(os.environ)
+    env["TBS_REPO"] = repo
+    env["TBS_REPORT_FILE"] = str(report_file)
+
+    cmd = [
+        python or sys.executable, "-m", "pytest",
+        "-p", "tbs.recorder.pytest_plugin",
+        "-p", "no:cacheprovider",
+        f"--rootdir={repo}",   # keep nodeids relative to the target repo
+        "--tb=no", "-q",
+        *(pytest_args or []),
+    ]
+    start = time.monotonic()
+    subprocess.run(cmd, cwd=repo, env=env, capture_output=True, text=True)
+    duration_ms = int((time.monotonic() - start) * 1000)
+
+    tests = _load_report(report_file)
+    _attach_symbols(tests, repo)
+
+    return TraceRecord(
+        schema_version=SCHEMA_VERSION,
+        commit=head_commit(repo),
+        recorded_at=time.time(),
+        env_fingerprint=env_fingerprint(repo),
+        duration_ms_total=duration_ms,
+        tests=tests,
+    )

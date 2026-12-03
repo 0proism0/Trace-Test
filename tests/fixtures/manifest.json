@@ -1,0 +1,114 @@
+{
+  "description": "Ground truth for the demo_project fixture: each planted regression branch and the tests it actually breaks (verified by running the full suite on each branch).",
+  "baseline_branch": "main",
+  "regressions": {
+    "reg-01-discount-rate": {
+      "kind": "direct_logic",
+      "expected_failures": [
+        "tests/test_cart.py::test_discount_above_threshold",
+        "tests/test_cart.py::test_total_with_discount_and_tax",
+        "tests/test_integration.py::test_full_purchase_flow"
+      ]
+    },
+    "reg-02-tax-rate": {
+      "kind": "direct_logic",
+      "expected_failures": [
+        "tests/test_cart.py::test_tax_calculation",
+        "tests/test_cart.py::test_total_with_discount_and_tax",
+        "tests/test_integration.py::test_full_purchase_flow",
+        "tests/test_payments.py::test_checkout_creates_order"
+      ]
+    },
+    "reg-03-lockout": {
+      "kind": "direct_logic",
+      "expected_failures": ["tests/test_auth.py::test_account_locks_after_max_attempts"]
+    },
+    "reg-04-subject-constant": {
+      "kind": "distant_dependency",
+      "expected_failures": [
+        "tests/test_notifications.py::test_order_confirmation_format",
+        "tests/test_payments.py::test_checkout_sends_confirmation_with_subject"
+      ]
+    },
+    "reg-05-welcome-constant": {
+      "kind": "distant_dependency",
+      "expected_failures": ["tests/test_notifications.py::test_send_welcome_uses_constant"]
+    },
+    "reg-06-config-yaml": {
+      "kind": "config_change",
+      "expected_failures": ["tests/test_integration.py::test_settings_loader_reads_config"]
+    },
+    "reg-07-config-env": {
+      "kind": "config_change_no_dependent_test",
+      "expected_failures": []
+    },
+    "reg-08-delete-release": {
+      "kind": "deletion",
+      "expected_failures": ["tests/test_inventory.py::test_release_restores_availability"]
+    },
+    "reg-09-rename-send": {
+      "kind": "rename_breaking_callers",
+      "expected_failures": [
+        "tests/test_auth.py::test_account_locks_after_max_attempts",
+        "tests/test_auth.py::test_attempts_reset_on_success",
+        "tests/test_auth.py::test_change_password",
+        "tests/test_auth.py::test_change_password_wrong_old",
+        "tests/test_auth.py::test_login_success",
+        "tests/test_auth.py::test_login_wrong_password",
+        "tests/test_auth.py::test_register_creates_user",
+        "tests/test_auth.py::test_register_duplicate_raises",
+        "tests/test_auth.py::test_register_sends_welcome_notification",
+        "tests/test_integration.py::test_full_purchase_flow",
+        "tests/test_integration.py::test_register_then_login_then_buy",
+        "tests/test_integration.py::test_stock_depleted_after_purchase",
+        "tests/test_inventory.py::test_release_restores_availability",
+        "tests/test_inventory.py::test_reserve_sends_low_stock_alert",
+        "tests/test_notifications.py::test_low_stock_alert",
+        "tests/test_notifications.py::test_order_confirmation_format",
+        "tests/test_notifications.py::test_send_stores_notification",
+        "tests/test_notifications.py::test_send_welcome_uses_constant",
+        "tests/test_notifications.py::test_sent_to_filters_by_user",
+        "tests/test_payments.py::test_checkout_clears_cart",
+        "tests/test_payments.py::test_checkout_creates_order",
+        "tests/test_payments.py::test_checkout_sends_confirmation_with_subject",
+        "tests/test_payments.py::test_double_refund_raises",
+        "tests/test_payments.py::test_order_history",
+        "tests/test_payments.py::test_refund"
+      ]
+    },
+    "reg-11-item-count": {
+      "kind": "symbol_discrimination",
+      "expected_failures": ["tests/test_cart.py::test_item_count"]
+    },
+    "reg-12-available": {
+      "kind": "symbol_discrimination",
+      "expected_failures": [
+        "tests/test_inventory.py::test_release_restores_availability",
+        "tests/test_inventory.py::test_reserve_reduces_availability"
+      ]
+    },
+    "reg-13-sent-to": {
+      "kind": "symbol_discrimination",
+      "expected_failures": ["tests/test_notifications.py::test_sent_to_filters_by_user"]
+    },
+    "reg-14-order-history": {
+      "kind": "symbol_discrimination",
+      "expected_failures": [
+        "tests/test_integration.py::test_register_then_login_then_buy",
+        "tests/test_payments.py::test_order_history"
+      ]
+    },
+    "reg-15-comment-only": {
+      "kind": "no_semantic_change",
+      "expected_failures": []
+    },
+    "reg-10-wide-db-update": {
+      "kind": "wide_utility",
+      "expected_failures": [
+        "tests/test_auth.py::test_account_locks_after_max_attempts",
+        "tests/test_auth.py::test_attempts_reset_on_success",
+        "tests/test_auth.py::test_change_password"
+      ]
+    }
+  }
+}

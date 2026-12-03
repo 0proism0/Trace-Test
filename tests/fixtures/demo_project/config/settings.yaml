@@ -1,0 +1,6 @@
+shop_name: DemoShop
+default_currency: USD
+session_timeout_minutes: 30
+email:
+  smtp_host: localhost
+  smtp_port: 25

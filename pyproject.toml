@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tbs"
+version = "0.1.0"
+description = "Trace-Based Test Selector: run only the tests affected by a code change"
+requires-python = ">=3.11"
+dependencies = [
+    "coverage>=7.4",
+    "gitpython>=3.1",
+    "pytest>=8.0",
+]
+
+[project.optional-dependencies]
+dev = ["hypothesis", "ruff", "mypy"]
+
+[project.scripts]
+tbs = "tbs.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.ruff]
+line-length = 100
+src = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests/unit", "tests/integration"]
