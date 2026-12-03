@@ -37,6 +37,11 @@ class SemanticChange:
     changed_module_names: set[str] = field(default_factory=set)
     """Top-level names (constants/assignments) whose value changed — used by the
     reference index to find affected files precisely."""
+    changed_names_by_symbol: dict[str, set[str]] = field(default_factory=dict)
+    """For modified class/module symbols: the member names and dict-literal
+    string keys whose values changed (e.g. a config dict key). Consumed by the
+    reference index when the symbol itself has no runtime coverers (class
+    bodies execute at import time — the collection-time blind spot)."""
 
     @property
     def module_level_changed(self) -> bool:
@@ -132,21 +137,81 @@ def line_to_symbol(source: str) -> dict[int, str]:
     return mapping
 
 
-def _module_level_names(source: str) -> dict[str, str]:
-    """Top-level simple assignments: name -> hash of its value expression."""
-    try:
-        tree = ast.parse(source)
-    except SyntaxError:
-        return {}
+def _assignment_names(stmts: list[ast.stmt]) -> dict[str, str]:
+    """Assignments in a statement list: name -> hash of value expression.
+    Also indexes identifier-like string keys of dict literals, so a change to
+    one config key inside a big dict is attributed to the KEY (which is what
+    consumers reference via subscript), not just the dict variable."""
     names: dict[str, str] = {}
-    for stmt in tree.body:
+    for stmt in stmts:
+        value: ast.AST | None = None
+        targets: list[ast.expr] = []
         if isinstance(stmt, ast.Assign):
-            for target in stmt.targets:
-                if isinstance(target, ast.Name):
-                    names[target.id] = _hash(stmt.value)
-        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
-            names[stmt.target.id] = _hash(stmt.value) if stmt.value else ""
+            value, targets = stmt.value, list(stmt.targets)
+        elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
+            value, targets = stmt.value, [stmt.target]
+        if value is None:
+            continue
+        # dict literals — including dicts wrapped in a call, e.g.
+        # default_config = ImmutableDict({"KEY": ...}): index the string KEYS
+        # (that's what consumers reference: app.config["KEY"]), and hash the
+        # variable itself WITHOUT dict contents, so a single-key change
+        # attributes to the key, not to every referencer of the variable.
+        dicts: list[ast.Dict] = []
+        if isinstance(value, ast.Dict):
+            dicts.append(value)
+        elif isinstance(value, ast.Call):
+            dicts.extend(a for a in value.args if isinstance(a, ast.Dict))
+            dicts.extend(kw.value for kw in value.keywords
+                         if isinstance(kw.value, ast.Dict))
+        for target in targets:
+            if isinstance(target, ast.Name):
+                if dicts:
+                    shell_src = type(value).__name__ + (
+                        getattr(getattr(value, "func", None), "id", "")
+                        or getattr(getattr(value, "func", None), "attr", ""))
+                    names[target.id] = hashlib.sha256(
+                        shell_src.encode()).hexdigest()[:16]
+                else:
+                    names[target.id] = _hash(value)
+        for d in dicts:
+            for k, v in zip(d.keys, d.values):
+                if isinstance(k, ast.Constant) and isinstance(k.value, str):
+                    names[k.value] = _hash(v)
     return names
+
+
+def _find_symbol_body(tree: ast.Module, qualname: str) -> list[ast.stmt] | None:
+    """Statement list of the symbol's own body (class body or module body)."""
+    if qualname == MODULE_SYMBOL:
+        return tree.body
+    node: ast.AST = tree
+    for part in qualname.split("."):
+        found = None
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, _DEF_TYPES) and child.name == part:
+                found = child
+                break
+        if found is None:
+            return None
+        node = found
+    return getattr(node, "body", None)
+
+
+def _changed_names(old_source: str, new_source: str, qualname: str) -> set[str]:
+    """Member/dict-key names whose values changed inside a class/module body."""
+    try:
+        old_tree, new_tree = ast.parse(old_source), ast.parse(new_source)
+    except SyntaxError:
+        return set()
+    old_body = _find_symbol_body(old_tree, qualname)
+    new_body = _find_symbol_body(new_tree, qualname)
+    if old_body is None or new_body is None:
+        return set()
+    old_names = _assignment_names(old_body)
+    new_names = _assignment_names(new_body)
+    return {n for n in set(old_names) | set(new_names)
+            if old_names.get(n) != new_names.get(n)}
 
 
 def semantic_diff(old_source: str | None, new_source: str | None) -> SemanticChange:
@@ -171,11 +236,20 @@ def semantic_diff(old_source: str | None, new_source: str | None) -> SemanticCha
 
     # which top-level constant/variable names changed value?
     if MODULE_SYMBOL in change.modified:
-        old_names = _module_level_names(old_source or "")
-        new_names = _module_level_names(new_source or "")
-        for name in set(old_names) | set(new_names):
-            if old_names.get(name) != new_names.get(name):
-                change.changed_module_names.add(name)
+        change.changed_module_names = _changed_names(
+            old_source or "", new_source or "", MODULE_SYMBOL)
         # if non-assignment module code changed (imports etc.) we can't name it:
         # changed_module_names stays possibly-empty and callers stay conservative
+
+    # for modified CLASS symbols: which members / config-dict keys changed?
+    # (class bodies execute at import time -> no runtime coverers -> the
+    # selector needs these names for the static-reference fallback)
+    for qual in change.modified:
+        if qual == MODULE_SYMBOL:
+            continue
+        # only class-like symbols (their body holds assignments); functions
+        # rarely do, and _assignment_names simply finds nothing there
+        names = _changed_names(old_source or "", new_source or "", qual)
+        if names:
+            change.changed_names_by_symbol[qual] = names
     return change

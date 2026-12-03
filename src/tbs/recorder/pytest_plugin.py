@@ -68,7 +68,11 @@ def pytest_unconfigure(config: pytest.Config) -> None:
 def pytest_runtest_setup(item: pytest.Item) -> None:
     global _cov, _tracking
     _read_files.clear()
-    _cov = coverage.Coverage(data_file=None, config_file=False, branch=False)
+    # source= restricts tracing to the repo: site-packages lines are never
+    # selected on (they're filtered out anyway), and tracing them per-test
+    # was measured at ~7x overhead on a real project vs ~1.2x with source=.
+    _cov = coverage.Coverage(data_file=None, config_file=False, branch=False,
+                             source=[_repo])
     _cov.start()
     _tracking = True
 

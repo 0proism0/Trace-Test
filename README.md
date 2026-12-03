@@ -52,6 +52,12 @@ would miss any known failure. It must always pass.
       `tbs audit` + Clopper-Pearson risk bound. Key finding: all 11 initial
       "false skips" were flaky-test label noise, not selector errors
       ([analysis](docs/trace-stability.md))
+- [x] Real-project validation on **Flask 3.1.3** (490 tests):
+      91–95% selection savings, 0 misses after
+      [post-mortem 0001](docs/postmortems/0001-config-dict-key.md) — the audit
+      loop caught a true false skip (config-dict-key change) on its first
+      real run ([full report](docs/real-project-flask.md),
+      [setup script](scripts/setup_flask_testbed.sh))
 - [ ] Phase 4 — ML predictive selection
 - [ ] Phase 5 — scale (Postgres, incremental traces)
 

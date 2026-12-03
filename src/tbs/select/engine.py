@@ -93,6 +93,22 @@ class _Ctx:
                 out |= self.tests_in_file(f)
         return out
 
+    def tests_touching_refs(self, refs: set[tuple[str, str]]) -> set[str]:
+        """Symbol-precise reference resolution: select coverers of the exact
+        symbols that reference a changed name. Falls back to file-level when
+        the referencing symbol has no coverers (import-time reference)."""
+        out: set[str] = set()
+        for f, sym in refs:
+            if sym != MODULE_SYMBOL:
+                hit = self.coverers_of_symbol(f, sym)
+                if hit:
+                    out |= hit
+                    continue
+            out |= self.coverers_of_file(f)
+            if f.endswith(".py"):
+                out |= self.tests_in_file(f)
+        return out
+
 
 def select(diff: DiffResult, store: SQLiteTraceStore, repo: str,
            canary_rate: float = 0.05, seed: int | None = None) -> Selection:
@@ -222,13 +238,40 @@ def _select_modified(ctx: _Ctx, c, add, notes) -> None:
         coverers = ctx.coverers_of_symbol(c.path, sym)
         add(coverers, f"R6: executes changed symbol {c.path}:{sym}")
         if not coverers:
-            notes.append(f"R6: changed symbol {sym} in {c.path} has no covering "
-                         f"test (dead code or untested)")
+            # No runtime coverers. For CLASS symbols this usually means the
+            # changed code runs at import time (class body / config dict) —
+            # the collection-time blind spot, one level down. Post-mortem
+            # 0001: fall back to static references on the changed member
+            # names, then to the importer closure. Never silently skip.
+            member_names = change.changed_names_by_symbol.get(sym, set())
+            handled = False
+            if member_names:
+                refs = ctx.static_index().referencers_of(member_names, exclude=c.path)
+                targets = ctx.tests_touching_refs(refs)
+                if targets:
+                    add(targets, f"R5: references changed member of {sym}: "
+                                 f"{', '.join(sorted(member_names))}")
+                    notes.append(f"R5: {c.path}:{sym} members "
+                                 f"[{', '.join(sorted(member_names))}] -> "
+                                 f"{len(targets)} test(s) via reference index")
+                    handled = True
+            if not handled and member_names:
+                # members changed but nobody references them by name: stay
+                # conservative via importer closure of the file
+                importers = ctx.static_index().importers_of(c.path, transitive_depth=2)
+                targets = ctx.tests_touching_files(importers)
+                if targets:
+                    add(targets, f"R6: import-time change in {c.path}:{sym} "
+                                 f"-> importer closure")
+                    handled = True
+            if not handled:
+                notes.append(f"R6: changed symbol {sym} in {c.path} has no covering "
+                             f"test (dead code or untested)")
         if sym in change.deleted:
             # static supplement: who references the dead name?
             short_name = sym.rsplit(".", 1)[-1]
             refs = ctx.static_index().referencers_of({short_name}, exclude=c.path)
-            targets = ctx.tests_touching_files(refs)
+            targets = ctx.tests_touching_refs(refs)
             add(targets, f"R3: references deleted symbol {sym}")
 
     # pure additions: nothing can call new code yet; the diff's own test
@@ -241,11 +284,12 @@ def _select_module_level(ctx: _Ctx, c, change, add, notes) -> None:
         # precise path: who references the changed constant(s)?
         refs = idx.referencers_of(change.changed_module_names, exclude=c.path)
         # expand through uncovered (collection-time) referencers one hop
-        expanded = set(refs)
-        for f in refs:
+        expanded_files = {f for f, _ in refs}
+        extra: set[str] = set()
+        for f in expanded_files:
             if not ctx.coverers_of_file(f):
-                expanded |= idx.importers_of(f, transitive_depth=1)
-        targets = ctx.tests_touching_files(expanded)
+                extra |= idx.importers_of(f, transitive_depth=1)
+        targets = ctx.tests_touching_refs(refs) | ctx.tests_touching_files(extra)
         names = ", ".join(sorted(change.changed_module_names))
         if targets:
             add(targets, f"R5: references changed module-level name(s): {names}")

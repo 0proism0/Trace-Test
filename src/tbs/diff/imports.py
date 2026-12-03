@@ -15,6 +15,8 @@ import ast
 import subprocess
 from dataclasses import dataclass, field
 
+from tbs.diff.symbols import MODULE_SYMBOL, line_to_symbol
+
 
 def git_show(repo: str, commit: str, path: str) -> str | None:
     proc = subprocess.run(
@@ -45,17 +47,19 @@ def _module_to_path(module: str, py_files: set[str]) -> str | None:
 class StaticIndex:
     commit: str
     py_files: list[str]
-    # name -> files referencing it (Name loads, Attribute attrs, from-imports)
-    references: dict[str, set[str]] = field(default_factory=dict)
+    # name -> {(file, enclosing_symbol)} referencing it — symbol-level
+    # precision so a config-key reference selects only the consuming
+    # function's coverers, not every test touching the file
+    references: dict[str, set[tuple[str, str]]] = field(default_factory=dict)
     # file -> set of repo files it imports
     imports: dict[str, set[str]] = field(default_factory=dict)
 
-    def referencers_of(self, names: set[str], exclude: str | None = None) -> set[str]:
-        out: set[str] = set()
+    def referencers_of(self, names: set[str],
+                       exclude: str | None = None) -> set[tuple[str, str]]:
+        out: set[tuple[str, str]] = set()
         for n in names:
             out |= self.references.get(n, set())
-        out.discard(exclude)
-        return out
+        return {(f, s) for f, s in out if f != exclude}
 
     def importers_of(self, path: str, transitive_depth: int = 1) -> set[str]:
         """Files importing `path`, optionally following the chain upwards."""
@@ -74,21 +78,39 @@ class StaticIndex:
 
 
 def _extract_names_and_imports(source: str, path: str,
-                               py_files: set[str]) -> tuple[set[str], set[str]]:
+                               py_files: set[str]
+                               ) -> tuple[dict[str, set[str]], set[str]]:
+    """Returns ({name: {enclosing symbols}}, imported repo files)."""
     try:
         tree = ast.parse(source)
     except SyntaxError:
-        return set(), set()
+        return {}, set()
 
-    names: set[str] = set()
+    lmap = line_to_symbol(source)
+
+    def sym_of(node: ast.AST) -> str:
+        return lmap.get(getattr(node, "lineno", 0), MODULE_SYMBOL)
+
+    names: dict[str, set[str]] = {}
+
+    def add(name: str, node: ast.AST) -> None:
+        names.setdefault(name, set()).add(sym_of(node))
+
     imported_files: set[str] = set()
     package = path.rsplit("/", 1)[0] if "/" in path else ""
 
     for node in ast.walk(tree):
         if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
-            names.add(node.id)
+            add(node.id, node)
         elif isinstance(node, ast.Attribute):
-            names.add(node.attr)
+            add(node.attr, node)
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+            # identifier-like string literals: config-dict keys are consumed
+            # via subscript (app.config["SOME_KEY"]), invisible to Name/
+            # Attribute indexing — index them as references too.
+            v = node.value
+            if 3 <= len(v) <= 64 and v.replace("_", "a").isalnum() and not v[0].isdigit():
+                add(v, node)
         elif isinstance(node, ast.Import):
             for alias in node.names:
                 target = _module_to_path(alias.name, py_files)
@@ -107,7 +129,7 @@ def _extract_names_and_imports(source: str, path: str,
                 imported_files.add(target)
             # `from app.constants import TAX_RATE` references TAX_RATE directly
             for alias in node.names:
-                names.add(alias.name)
+                add(alias.name, node)
 
     return names, imported_files
 
@@ -122,6 +144,7 @@ def build_static_index(repo: str, commit: str) -> StaticIndex:
             continue
         names, imported = _extract_names_and_imports(source, path, py_set)
         index.imports[path] = imported
-        for n in names:
-            index.references.setdefault(n, set()).add(path)
+        for n, syms in names.items():
+            index.references.setdefault(n, set()).update(
+                (path, s) for s in syms)
     return index

@@ -222,6 +222,25 @@ class SQLiteTraceStore(TraceStore):
         ]
         return sorted(out, key=lambda x: x[2])
 
+    def failing_tests_at(self, commit: str, repo: str | None = None,
+                         max_walk: int = 50) -> set[str]:
+        """Tests whose latest recorded outcome at `commit` (or its nearest
+        snapshotted ancestor) was failed/error — the pre-existing failures."""
+        target = commit
+        if repo is not None:
+            snap = self.nearest_snapshot(repo, commit, max_walk)
+            if snap is None:
+                return set()
+            target = snap.commit
+        rows = self.con.execute(
+            "SELECT test_id, outcome FROM outcomes WHERE commit_hash = ? "
+            "ORDER BY recorded_at", (target,),
+        ).fetchall()
+        latest: dict[str, str] = {}
+        for tid, outcome in rows:
+            latest[tid] = outcome
+        return {tid for tid, o in latest.items() if o in ("failed", "error")}
+
     def put_audit(self, commit: str, range_desc: str, full_run: bool,
                   selected_count: int, failure_count: int, missed: list[str],
                   flaky_missed: list[str] | None = None) -> None:

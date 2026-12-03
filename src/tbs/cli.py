@@ -45,7 +45,7 @@ def _cmd_record(args: argparse.Namespace) -> int:
     for i in range(args.repeat):
         print(f"recording traces in {args.repo} "
               f"(run {i + 1}/{args.repeat}) ...", file=sys.stderr)
-        record = run_and_record(args.repo, python=sys.executable)
+        record = run_and_record(args.repo, python=args.python or sys.executable)
         store.put_snapshot(record)   # repeated runs merge by union (Phase 3)
     store.close()
     failed = [t for t in record.tests.values() if t.outcome != "passed"]
@@ -60,7 +60,7 @@ def _cmd_audit(args: argparse.Namespace) -> int:
     and record any false skips. This is the instrument that measures safety."""
     diff, sel = _resolve_selection(args)
     repo = Path(args.repo).resolve()
-    record = run_and_record(str(repo), python=sys.executable)
+    record = run_and_record(str(repo), python=args.python or sys.executable)
     failures = {t.test_id for t in record.tests.values()
                 if t.outcome in ("failed", "error")}
 
@@ -69,9 +69,15 @@ def _cmd_audit(args: argparse.Namespace) -> int:
     # trace-relevant to this change is label noise, not a missed regression —
     # no selector could 'catch' a random failure. Tracked separately.
     flaky_set = {tid for tid, _, _ in store.flaky_tests()}
+    # Pre-existing failures: tests already failing at the BASE commit are not
+    # regressions introduced by this change (real projects always have some).
+    baseline_failures = store.failing_tests_at(diff.base, repo=str(repo))
     raw_missed = sorted(failures - set(sel.tests)) if not sel.full_run else []
-    missed = [m for m in raw_missed if m not in flaky_set]
+    missed = [m for m in raw_missed
+              if m not in flaky_set and m not in baseline_failures]
     flaky_missed = [m for m in raw_missed if m in flaky_set]
+    pre_existing = [m for m in raw_missed
+                    if m not in flaky_set and m in baseline_failures]
 
     store.put_outcomes(record.commit, {
         t.test_id: (t.outcome, t.duration_ms) for t in record.tests.values()
@@ -89,6 +95,8 @@ def _cmd_audit(args: argparse.Namespace) -> int:
         print(f"  FALSE SKIP: {m}", file=sys.stderr)
     for m in flaky_missed:
         print(f"  flaky-fail (excluded): {m}", file=sys.stderr)
+    for m in pre_existing:
+        print(f"  pre-existing failure (excluded): {m}", file=sys.stderr)
     print(format_risk(n_audits, total_missed), file=sys.stderr)
     return 1 if missed else 0
 
@@ -217,6 +225,8 @@ def main(argv: list[str] | None = None) -> int:
     add_common(p_rec)
     p_rec.add_argument("--repeat", type=int, default=1,
                        help="record N times; traces merge by union, stability tracked")
+    p_rec.add_argument("--python", default=None,
+                       help="python interpreter for the target repo's venv")
     p_rec.set_defaults(func=_cmd_record)
 
     p_audit = sub.add_parser("audit", help="full run vs selection: measure false skips")
@@ -224,6 +234,8 @@ def main(argv: list[str] | None = None) -> int:
     add_common(p_audit)
     p_audit.add_argument("--canary-rate", type=float, default=0.05)
     p_audit.add_argument("--seed", type=int, default=None)
+    p_audit.add_argument("--python", default=None,
+                         help="python interpreter for the target repo's venv")
     p_audit.set_defaults(func=_cmd_audit)
 
     p_stats = sub.add_parser("stats", help="risk bound, flaky tests, trace stability")

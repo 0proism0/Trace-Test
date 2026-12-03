@@ -28,3 +28,4 @@ src = ["src"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests/unit", "tests/integration"]
+norecursedirs = ["tests/fixtures", "testbeds", ".venv*"]
