@@ -42,41 +42,29 @@ The gate (`tests/integration/test_planted_regressions.py`) replays 10 planted
 regression branches in `tests/fixtures/demo_project` and fails if the selector
 would miss any known failure. It must always pass.
 
-## Status
+## What it does today
 
-- [x] Phase 0 — fixture project + diff classifier
-- [x] Phase 1 — file-level MVP ([retro](docs/phase1-retro.md))
-- [x] Phase 2 — symbol-level selection + static reference index + config-file
-      dependency tracking ([retro](docs/phase2-retro.md)): 55% fewer selected
-      tests than Phase 1, comment-only diffs select nothing, still 15/15
-      planted regressions caught
-- [x] Phase 3 — flakiness & trace-stability handling ([retro](docs/phase3-retro.md)):
-      union traces, Jaccard volatility tracking, DeFlaker-style quarantine,
-      `tbs audit` + Clopper-Pearson risk bound. Key finding: all 11 initial
-      "false skips" were flaky-test label noise, not selector errors
-      ([analysis](docs/trace-stability.md))
-- [x] Real-project validation on **Flask 3.1.3** (490 tests):
-      91–95% selection savings, 0 misses after
-      [post-mortem 0001](docs/postmortems/0001-config-dict-key.md) — the audit
-      loop caught a true false skip (config-dict-key change) on its first
-      real run ([full report](docs/real-project-flask.md),
-      [setup script](scripts/setup_flask_testbed.sh))
-- [x] Phase 4 (bootstrap) — ML failure prediction in **shadow mode**
-      ([report](docs/phase4-bootstrap.md)): mutation-testing data generator,
-      10-feature extractor, pure-python logistic regression with walk-forward
-      evaluation (100% recall @ 24.7% selection on held-out mutations),
-      `tbs train` / `tbs predict`. ML ranks; it never decides.
-- [x] Scale hardening ([report](docs/scale-report.md)): 100 modules / 800
-      tests / 100 commits benchmark — selection 6–12× faster (deep-base
-      4.9s → 0.4s), store 57× smaller (205MB → 3.6MB), `tbs prune` for
-      history retention, batched git I/O, per-selection inverted indexes
-- [x] Phase 5 — scale-out ([GB-scale playbook](docs/gb-scale-playbook.md)):
-      **delta recording** (`tbs record --delta`: 2.8s vs 12s full on the
-      800-test repo), **sharded recording** (`--shard K/N`, union-merged),
-      **Postgres backend** (`TBS_PG_DSN`, experimental) behind the unchanged
-      `TraceStore` interface
+- **Symbol-level selection** — comment-only diffs select nothing; a
+  one-function change selects only the tests that execute it. Config-file
+  changes select only the tests recorded reading them.
+- **Works on uncommitted changes** (`tbs run`), committed ranges, and
+  parallel suites (`--pytest-args="-n 4"`).
+- **Safety instrumentation** — audits, canaries, flaky-test quarantine, and a
+  statistical false-skip bound (`tbs stats --risk`). Validated on 15 planted
+  regressions, 40 mutations, and Flask 3.1.3 (490 tests, 91–95% savings,
+  zero misses).
+- **ML failure prediction in shadow mode** — `tbs train` / `tbs predict`;
+  the model ranks tests but never decides what to skip.
+- **Scales with your history** — deep-history selection in ~0.4s, ~1MB per
+  800-test snapshot, `tbs prune` retention. See
+  [scale report](docs/scale-report.md).
+- **Scale-out recording** — `tbs record --delta` (incremental, seconds per
+  merge) and `--shard K/N` (parallel workers); optional Postgres backend via
+  `TBS_PG_DSN`. See the [GB-scale playbook](docs/gb-scale-playbook.md).
 
-## Phase 3 commands
+Engineering notes and measurement reports live in [docs/](docs/).
+
+## More commands
 
 ```bash
 tbs record --repeat 5     # union traces + stability measurement
