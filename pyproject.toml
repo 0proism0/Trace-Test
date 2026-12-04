@@ -15,6 +15,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["hypothesis", "ruff", "mypy"]
+postgres = ["pg8000"]
 
 [project.scripts]
 tbs = "tbs.cli:main"

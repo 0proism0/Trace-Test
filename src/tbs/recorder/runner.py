@@ -133,6 +133,18 @@ def _attach_symbols(tests: dict[str, TestTrace], repo: str) -> None:
             trace.symbols[fpath] = sorted({lmap.get(line, "<module>") for line in lines})
 
 
+def collect_test_ids(repo: str, python: str | None = None) -> list[str]:
+    """Enumerate the suite's test nodeids without running them."""
+    repo = str(Path(repo).resolve())
+    out = subprocess.run(
+        [python or sys.executable, "-m", "pytest", "--collect-only", "-q",
+         "-p", "no:cacheprovider", f"--rootdir={repo}"],
+        cwd=repo, capture_output=True, text=True,
+    )
+    return [line.strip() for line in out.stdout.splitlines()
+            if "::" in line and not line.startswith((" ", "<", "="))]
+
+
 def run_and_record(repo: str, pytest_args: list[str] | None = None,
                    python: str | None = None) -> TraceRecord:
     """Run the full suite in `repo` under per-test coverage; return a TraceRecord."""

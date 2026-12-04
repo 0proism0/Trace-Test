@@ -70,8 +70,11 @@ would miss any known failure. It must always pass.
       tests / 100 commits benchmark — selection 6–12× faster (deep-base
       4.9s → 0.4s), store 57× smaller (205MB → 3.6MB), `tbs prune` for
       history retention, batched git I/O, per-selection inverted indexes
-- [ ] Phase 5 (remaining) — Postgres/distributed store when measurements
-      demand it
+- [x] Phase 5 — scale-out ([GB-scale playbook](docs/gb-scale-playbook.md)):
+      **delta recording** (`tbs record --delta`: 2.8s vs 12s full on the
+      800-test repo), **sharded recording** (`--shard K/N`, union-merged),
+      **Postgres backend** (`TBS_PG_DSN`, experimental) behind the unchanged
+      `TraceStore` interface
 
 ## Phase 3 commands
 

@@ -9,6 +9,7 @@ import sys
 from pathlib import Path
 
 from tbs.diff.git_diff import get_diff
+from tbs.recorder.delta import record as record_delta
 from tbs.predict.features import FeatureExtractor
 from tbs.predict.model import LogisticModel  # noqa: F401 (re-export for scripts)
 from tbs.predict.replay import format_report, replay
@@ -19,7 +20,13 @@ from tbs.select.engine import select as run_select
 from tbs.store.db import SQLiteTraceStore
 
 
-def _store(repo: str) -> SQLiteTraceStore:
+def _store(repo: str):
+    """Store factory: Postgres when TBS_PG_DSN is set (Phase 5), else SQLite."""
+    import os
+    dsn = os.environ.get("TBS_PG_DSN")
+    if dsn:
+        from tbs.store.pg import PostgresTraceStore
+        return PostgresTraceStore(dsn)
     return SQLiteTraceStore(Path(repo).resolve() / ".tbs" / "traces.db")
 
 
@@ -46,6 +53,19 @@ def _cmd_diff(args: argparse.Namespace) -> int:
 
 def _cmd_record(args: argparse.Namespace) -> int:
     store = _store(args.repo)
+    shard = None
+    if args.shard:
+        k, _, n = args.shard.partition("/")
+        shard = (int(k), int(n))
+    if args.delta or shard:
+        stats = record_delta(args.repo, store,
+                             python=args.python or sys.executable,
+                             delta=args.delta, shard=shard)
+        print(f"{stats.mode}: {stats.rerecorded} re-recorded, "
+              f"{stats.total} total at {stats.commit[:8]} "
+              f"({stats.duration_ms} ms)", file=sys.stderr)
+        store.close()
+        return 0
     for i in range(args.repeat):
         print(f"recording traces in {args.repo} "
               f"(run {i + 1}/{args.repeat}) ...", file=sys.stderr)
@@ -299,6 +319,11 @@ def main(argv: list[str] | None = None) -> int:
                        help="python interpreter for the target repo's venv")
     p_rec.add_argument("--pytest-args", default=None,
                        help="extra pytest args, e.g. '--pytest-args=\"-n 4\"' for xdist")
+    p_rec.add_argument("--delta", action="store_true",
+                       help="incremental: re-record only tests affected since "
+                            "the last snapshot (nightly full record still required)")
+    p_rec.add_argument("--shard", default=None, metavar="K/N",
+                       help="record only shard K of N (union-merged across runs)")
     p_rec.set_defaults(func=_cmd_record)
 
     p_audit = sub.add_parser("audit", help="full run vs selection: measure false skips")
