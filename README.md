@@ -66,7 +66,12 @@ would miss any known failure. It must always pass.
       10-feature extractor, pure-python logistic regression with walk-forward
       evaluation (100% recall @ 24.7% selection on held-out mutations),
       `tbs train` / `tbs predict`. ML ranks; it never decides.
-- [ ] Phase 5 — scale (Postgres, incremental traces)
+- [x] Scale hardening ([report](docs/scale-report.md)): 100 modules / 800
+      tests / 100 commits benchmark — selection 6–12× faster (deep-base
+      4.9s → 0.4s), store 57× smaller (205MB → 3.6MB), `tbs prune` for
+      history retention, batched git I/O, per-selection inverted indexes
+- [ ] Phase 5 (remaining) — Postgres/distributed store when measurements
+      demand it
 
 ## Phase 3 commands
 

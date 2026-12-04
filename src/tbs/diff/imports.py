@@ -27,6 +27,43 @@ def git_show(repo: str, commit: str, path: str) -> str | None:
     return proc.stdout if proc.returncode == 0 else None
 
 
+def git_show_many(repo: str, commit: str, paths: list[str]) -> dict[str, str | None]:
+    """Read many files at one commit via a SINGLE `git cat-file --batch`
+    process. Scale note: spawning one `git show` per file costs ~5-10 ms
+    each — seconds on large repos; batching does it in one round trip.
+    Responses arrive in query order; headers carry the resolved sha, so we
+    consume blobs sequentially per the query list."""
+    if not paths:
+        return {}
+    proc = subprocess.run(
+        ["git", "-C", repo, "cat-file", "--batch"],
+        input="".join(f"{commit}:{p}\n" for p in paths).encode(),
+        capture_output=True,
+    )
+    out = proc.stdout
+    result: dict[str, str | None] = {}
+    pos = 0
+    for path in paths:
+        try:
+            end = out.index(b"\n", pos)
+        except ValueError:
+            result[path] = None
+            continue
+        header = out[pos:end].decode()
+        pos = end + 1
+        if header.endswith(" missing"):
+            result[path] = None
+            continue
+        try:
+            size = int(header.rsplit(" ", 1)[1])
+        except (ValueError, IndexError):
+            result[path] = None
+            continue
+        result[path] = out[pos:pos + size].decode("utf-8", errors="replace")
+        pos += size + 1  # skip blob + trailing newline
+    return result
+
+
 def source_at(repo: str, ref: str | None, path: str) -> str | None:
     """Source of `path` at `ref` — or the working tree when ref is WORKTREE/None."""
     if ref in (None, "", "WORKTREE"):
@@ -167,9 +204,10 @@ def build_static_index(repo: str, commit: str, store=None) -> StaticIndex:
 
     py_files = list_py_files(repo, commit)
     py_set = set(py_files)
+    sources = git_show_many(repo, commit, py_files)   # one batched git call
     index = StaticIndex(commit=commit, py_files=py_files)
     for path in py_files:
-        source = git_show(repo, commit, path)
+        source = sources.get(path)
         if source is None:
             continue
         names, imported = _extract_names_and_imports(source, path, py_set)

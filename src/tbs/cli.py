@@ -107,6 +107,15 @@ def _cmd_audit(args: argparse.Namespace) -> int:
     return 1 if missed else 0
 
 
+def _cmd_prune(args: argparse.Namespace) -> int:
+    store = _store(args.repo)
+    deleted = store.prune_snapshots(keep=args.keep)
+    store.close()
+    print(f"pruned {deleted} old snapshot(s); kept newest {args.keep} "
+          f"(outcomes preserved)")
+    return 0
+
+
 def _cmd_stats(args: argparse.Namespace) -> int:
     store = _store(args.repo)
     out = []
@@ -321,6 +330,11 @@ def main(argv: list[str] | None = None) -> int:
     add_common(p_replay)
     p_replay.add_argument("--seed", type=int, default=42)
     p_replay.set_defaults(func=_cmd_replay)
+
+    p_prune = sub.add_parser("prune", help="delete old trace snapshots (keep newest N)")
+    add_common(p_prune)
+    p_prune.add_argument("--keep", type=int, default=10)
+    p_prune.set_defaults(func=_cmd_prune)
 
     p_stats = sub.add_parser("stats", help="risk bound, flaky tests, trace stability")
     add_common(p_stats)

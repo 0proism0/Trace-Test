@@ -6,12 +6,35 @@ import json
 import sqlite3
 import subprocess
 import time
+import zlib
 from abc import ABC, abstractmethod
 from pathlib import Path
 
 from tbs.recorder.runner import TraceRecord
 
 _SCHEMA = (Path(__file__).parent / "schema.sql").read_text()
+
+
+def _pack(symset: set[tuple[str, str]]) -> bytes:
+    """Compress a set of (file, symbol) pairs for storage."""
+    return zlib.compress(json.dumps(sorted([list(p) for p in symset])).encode())
+
+
+def _unpack(raw) -> set[tuple[str, str]]:
+    """Read a packed set; tolerates legacy plain-JSON rows."""
+    if isinstance(raw, bytes):
+        raw = zlib.decompress(raw).decode()
+    return {tuple(x) for x in json.loads(raw)}
+
+
+def _pack_strs(items: set[str]) -> bytes:
+    return zlib.compress(json.dumps(sorted(items)).encode())
+
+
+def _unpack_strs(raw) -> set[str]:
+    if isinstance(raw, bytes):
+        raw = zlib.decompress(raw).decode()
+    return set(json.loads(raw))
 
 
 class TraceStore(ABC):
@@ -72,19 +95,25 @@ class SQLiteTraceStore(TraceStore):
         if existing is not None:
             record = _union_records(existing, record)
         with self.con:
+            # zlib-compress the JSON record: ~10x smaller. Scale note: the
+            # full per-test record dominated store size (~29 MB/snapshot at
+            # 800 tests uncompressed -> few MB compressed).
+            payload = sqlite3.Binary(zlib.compress(record.to_json().encode()))
             self.con.execute(
                 "INSERT OR REPLACE INTO snapshots VALUES (?, ?, ?, ?, ?)",
                 (record.commit, record.env_fingerprint, record.recorded_at,
-                 record.duration_ms_total, record.to_json()),
+                 record.duration_ms_total, payload),
             )
-            self.con.execute("DELETE FROM traces WHERE commit_hash = ?", (record.commit,))
+            self.con.execute("DELETE FROM trace_files WHERE commit_hash = ?",
+                             (record.commit,))
+            by_file: dict[str, set[str]] = {}
+            for t in record.tests.values():
+                for fpath in t.coverage:
+                    by_file.setdefault(fpath, set()).add(t.test_id)
             self.con.executemany(
-                "INSERT INTO traces VALUES (?, ?, ?, ?)",
-                [
-                    (record.commit, t.test_id, fpath, json.dumps(lines))
-                    for t in record.tests.values()
-                    for fpath, lines in t.coverage.items()
-                ],
+                "INSERT INTO trace_files VALUES (?, ?, ?)",
+                [(record.commit, fpath, _pack_strs(tids))
+                 for fpath, tids in by_file.items()],
             )
             # outcomes are append-only history (one row per run) — never merged
             self.con.executemany(
@@ -104,26 +133,25 @@ class SQLiteTraceStore(TraceStore):
                 "FROM test_stability WHERE commit_hash = ? AND test_id = ?",
                 (record.commit, t.test_id),
             ).fetchone() if self._has_stability_sets() else None
+            # symbol sets are stored zlib-compressed (large on big suites)
             if row is None:
                 self.con.execute(
                     "INSERT OR REPLACE INTO test_stability "
                     "(commit_hash, test_id, runs, union_count, intersection_count, "
                     " union_json, inter_json) VALUES (?, ?, ?, ?, ?, ?, ?)",
                     (record.commit, t.test_id, 1, len(symset), len(symset),
-                     json.dumps(sorted(map(list, symset))),
-                     json.dumps(sorted(map(list, symset)))),
+                     _pack(symset), _pack(symset)),
                 )
             else:
                 runs, _, _, uj, ij = row
-                union = {tuple(x) for x in json.loads(uj)} | symset
-                inter = {tuple(x) for x in json.loads(ij)} & symset
+                union = _unpack(uj) | symset
+                inter = _unpack(ij) & symset
                 self.con.execute(
                     "UPDATE test_stability SET runs = ?, union_count = ?, "
                     "intersection_count = ?, union_json = ?, inter_json = ? "
                     "WHERE commit_hash = ? AND test_id = ?",
                     (runs + 1, len(union), len(inter),
-                     json.dumps(sorted(map(list, union))),
-                     json.dumps(sorted(map(list, inter))),
+                     _pack(union), _pack(inter),
                      record.commit, t.test_id),
                 )
 
@@ -131,10 +159,21 @@ class SQLiteTraceStore(TraceStore):
         row = self.con.execute(
             "SELECT record_json FROM snapshots WHERE commit_hash = ?", (commit,)
         ).fetchone()
-        return TraceRecord.from_json(row[0]) if row else None
+        if not row:
+            return None
+        raw = row[0]
+        if isinstance(raw, bytes):           # compressed (new format)
+            return TraceRecord.from_json(zlib.decompress(raw).decode())
+        return TraceRecord.from_json(raw)    # legacy plain-text JSON
 
     def nearest_snapshot(self, repo: str, commit: str, max_walk: int = 50) -> TraceRecord | None:
-        """Walk first-parent history from `commit` until a snapshot exists."""
+        """Walk first-parent history from `commit` until a snapshot exists.
+
+        Scale note: fetch the set of snapshotted hashes ONCE (cheap) instead
+        of SELECTing and JSON-parsing the full record for every ancestor —
+        on deep history with large records the old way was O(walk x record
+        size) of wasted parsing.
+        """
         try:
             out = subprocess.run(
                 ["git", "-C", repo, "rev-list", "--first-parent", f"--max-count={max_walk}", commit],
@@ -142,10 +181,10 @@ class SQLiteTraceStore(TraceStore):
             )
         except subprocess.CalledProcessError:
             return None
+        have = {r[0] for r in self.con.execute("SELECT commit_hash FROM snapshots")}
         for ancestor in out.stdout.split():
-            rec = self.get_snapshot(ancestor)
-            if rec is not None:
-                return rec
+            if ancestor in have:
+                return self.get_snapshot(ancestor)   # parse exactly one record
         return None
 
     def put_outcomes(self, commit: str, outcomes: dict[str, tuple[str, int]]) -> None:
@@ -161,10 +200,13 @@ class SQLiteTraceStore(TraceStore):
             return set()
         placeholders = ",".join("?" for _ in files)
         rows = self.con.execute(
-            f"SELECT DISTINCT test_id FROM traces WHERE commit_hash = ? AND file_path IN ({placeholders})",
+            f"SELECT test_ids FROM trace_files WHERE commit_hash = ? AND file_path IN ({placeholders})",
             [commit, *files],
         ).fetchall()
-        return {r[0] for r in rows}
+        out: set[str] = set()
+        for (blob,) in rows:
+            out |= _unpack_strs(blob)
+        return out
 
     def files_with_no_coverage(self, commit: str, files: list[str]) -> set[str]:
         """Changed files no test ever covered -> collection-time deps -> select all."""
@@ -172,7 +214,7 @@ class SQLiteTraceStore(TraceStore):
             return set()
         placeholders = ",".join("?" for _ in files)
         rows = self.con.execute(
-            f"SELECT DISTINCT file_path FROM traces WHERE commit_hash = ? AND file_path IN ({placeholders})",
+            f"SELECT file_path FROM trace_files WHERE commit_hash = ? AND file_path IN ({placeholders})",
             [commit, *files],
         ).fetchall()
         covered = {r[0] for r in rows}
@@ -180,9 +222,12 @@ class SQLiteTraceStore(TraceStore):
 
     def all_tests(self, commit: str) -> set[str]:
         rows = self.con.execute(
-            "SELECT DISTINCT test_id FROM traces WHERE commit_hash = ?", (commit,)
+            "SELECT test_ids FROM trace_files WHERE commit_hash = ?", (commit,)
         ).fetchall()
-        return {r[0] for r in rows}
+        out: set[str] = set()
+        for (blob,) in rows:
+            out |= _unpack_strs(blob)
+        return out
 
     # ---- Phase 3: flakiness, stability, audit ----
 
@@ -262,17 +307,40 @@ class SQLiteTraceStore(TraceStore):
         ).fetchone()
         return row[0], row[1]
 
+    def prune_snapshots(self, keep: int = 10) -> int:
+        """Delete all but the newest `keep` snapshots (and their traces/index
+        cache). Outcomes are kept — they are small and feed the ML history.
+        Returns the number of snapshots deleted."""
+        rows = self.con.execute(
+            "SELECT commit_hash FROM snapshots ORDER BY recorded_at DESC"
+        ).fetchall()
+        doomed = [r[0] for r in rows[keep:]]
+        if not doomed:
+            return 0
+        with self.con:
+            for c in doomed:
+                self.con.execute("DELETE FROM snapshots WHERE commit_hash = ?", (c,))
+                self.con.execute("DELETE FROM trace_files WHERE commit_hash = ?", (c,))
+                self.con.execute("DELETE FROM test_stability WHERE commit_hash = ?", (c,))
+                self.con.execute("DELETE FROM index_cache WHERE commit_hash = ?", (c,))
+        return len(doomed)
+
     def get_cached_index(self, commit: str) -> dict | None:
         row = self.con.execute(
             "SELECT payload FROM index_cache WHERE commit_hash = ?", (commit,)
         ).fetchone()
-        return json.loads(row[0]) if row else None
+        if not row:
+            return None
+        raw = row[0]
+        if isinstance(raw, bytes):
+            raw = zlib.decompress(raw).decode()
+        return json.loads(raw)
 
     def put_cached_index(self, commit: str, payload: dict) -> None:
         with self.con:
             self.con.execute(
                 "INSERT OR REPLACE INTO index_cache VALUES (?, ?)",
-                (commit, json.dumps(payload)),
+                (commit, sqlite3.Binary(zlib.compress(json.dumps(payload).encode()))),
             )
 
     def close(self) -> None:

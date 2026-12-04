@@ -27,7 +27,7 @@ from dataclasses import dataclass, field
 
 from tbs.diff.classify import FileKind
 from tbs.diff.git_diff import DiffResult
-from tbs.diff.imports import StaticIndex, build_static_index, source_at
+from tbs.diff.imports import StaticIndex, build_static_index, git_show_many, source_at
 from tbs.diff.symbols import MODULE_SYMBOL, semantic_diff
 from tbs.recorder.runner import TestTrace, env_fingerprint
 from tbs.store.db import SQLiteTraceStore
@@ -55,6 +55,19 @@ class _Ctx:
         self.repo = repo
         self.snapshot = snapshot
         self._static_index: StaticIndex | None = None
+        # batch-prefetch changed sources: 2 git calls total instead of 2 per
+        # changed file (dominant cost on wide diffs / deep bases)
+        self._src_old: dict[str, str | None] = {}
+        self._src_new: dict[str, str | None] = {}
+        paths = [c.path for c in diff.by_kind(FileKind.CODE)
+                 if c.status not in {"D", "R"}]
+        if paths:
+            self._src_old = git_show_many(repo, diff.base, paths)
+            self._src_new = (
+                {p: source_at(repo, diff.head, p) for p in paths}
+                if diff.head == "WORKTREE"
+                else git_show_many(repo, diff.head, paths)
+            )
 
     @property
     def all_tests(self) -> set[str]:
@@ -64,6 +77,24 @@ class _Ctx:
     def has_symbols(self) -> bool:
         return any(t.symbols for t in self.snapshot.tests.values())
 
+    def _build_indexes(self) -> None:
+        """Inverted indexes, built ONCE per selection. Scale note: previously
+        every coverers_of_* call scanned all tests, so a K-file change on an
+        N-test suite cost O(K x N) scans; now it's O(N) once + O(1) lookups."""
+        self._by_file: dict[str, set[str]] = {}
+        self._by_symbol: dict[tuple[str, str], set[str]] = {}
+        self._by_dep: dict[str, set[str]] = {}
+        self._by_testfile: dict[str, set[str]] = {}
+        for tid, t in self.snapshot.tests.items():
+            self._by_testfile.setdefault(tid.split("::")[0], set()).add(tid)
+            for f in t.coverage:
+                self._by_file.setdefault(f, set()).add(tid)
+            for f, syms in t.symbols.items():
+                for s in syms:
+                    self._by_symbol.setdefault((f, s), set()).add(tid)
+            for d in t.file_deps:
+                self._by_dep.setdefault(d, set()).add(tid)
+
     def static_index(self) -> StaticIndex:
         if self._static_index is None:
             self._static_index = build_static_index(
@@ -71,19 +102,24 @@ class _Ctx:
         return self._static_index
 
     def coverers_of_file(self, path: str) -> set[str]:
-        return {tid for tid, t in self.snapshot.tests.items() if path in t.coverage}
+        if not hasattr(self, "_by_file"):
+            self._build_indexes()
+        return self._by_file.get(path, set())
 
     def coverers_of_symbol(self, path: str, symbol: str) -> set[str]:
-        return {
-            tid for tid, t in self.snapshot.tests.items()
-            if symbol in t.symbols.get(path, [])
-        }
+        if not hasattr(self, "_by_symbol"):
+            self._build_indexes()
+        return self._by_symbol.get((path, symbol), set())
 
     def readers_of(self, path: str) -> set[str]:
-        return {tid for tid, t in self.snapshot.tests.items() if path in t.file_deps}
+        if not hasattr(self, "_by_dep"):
+            self._build_indexes()
+        return self._by_dep.get(path, set())
 
     def tests_in_file(self, path: str) -> set[str]:
-        return {tid for tid in self.snapshot.tests if tid.split("::")[0] == path}
+        if not hasattr(self, "_by_testfile"):
+            self._build_indexes()
+        return self._by_testfile.get(path, set())
 
     def tests_touching_files(self, files: set[str]) -> set[str]:
         """Tests covering any of these files at runtime, plus tests defined in
@@ -222,8 +258,8 @@ def _select_modified(ctx: _Ctx, c, add, notes) -> None:
             add(ctx.all_tests, f"R5(v1): collection-time file changed ({c.path})")
         return
 
-    old_src = source_at(ctx.repo, ctx.diff.base, c.path)
-    new_src = source_at(ctx.repo, ctx.diff.head, c.path)
+    old_src = ctx._src_old.get(c.path)
+    new_src = ctx._src_new.get(c.path)
     change = semantic_diff(old_src, new_src)
 
     if change.parse_error:
@@ -315,4 +351,6 @@ def _select_module_level(ctx: _Ctx, c, change, add, notes) -> None:
         else:
             notes.append(f"R6: module-level change in {c.path}, no importers found "
                          f"-> select all")
+            add(ctx.all_tests, f"R6: untraced module-level change in {c.path}")
+
             add(ctx.all_tests, f"R6: untraced module-level change in {c.path}")
