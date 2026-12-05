@@ -419,12 +419,22 @@ class SQLiteTraceStore(TraceStore):
         total_missed = sum(len(json.loads(m)) for (m,) in rows)
         return n_audits, n_with_miss, total_missed
 
-    def outcome_counts_at(self, commit: str) -> dict[str, tuple[int, int]]:
+    def outcome_counts_at(
+        self, commit: str, as_of: float | None = None
+    ) -> dict[str, tuple[int, int]]:
         """Per-test (fail_count, pass_count) at a commit — for Fisher tests
-        comparing failure proportions before/after a change (评审 #6)."""
-        rows = self.con.execute(
-            "SELECT test_id, outcome FROM outcomes WHERE commit_hash = ?", (commit,)
-        ).fetchall()
+        comparing failure proportions before/after a change (评审 #6)。
+        as_of：只统计 recorded_at < as_of 的历史（工作区审计时，base 与 head
+        常为同一 commit，必须用时间截点区分“之前”与“本次”）。"""
+        if as_of is not None:
+            rows = self.con.execute(
+                "SELECT test_id, outcome FROM outcomes WHERE commit_hash = ? AND recorded_at < ?",
+                (commit, as_of),
+            ).fetchall()
+        else:
+            rows = self.con.execute(
+                "SELECT test_id, outcome FROM outcomes WHERE commit_hash = ?", (commit,)
+            ).fetchall()
         counts: dict[str, list[int]] = {}
         for tid, outcome in rows:
             c = counts.setdefault(tid, [0, 0])

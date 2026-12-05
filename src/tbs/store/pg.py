@@ -73,7 +73,6 @@ class PostgresTraceStore(TraceStore):
     def _q(sql: str) -> str:
         return sql.replace("?", "%s")
 
-
     def _exec(self, sql: str, params=()):
         cur = self.con.cursor()
         try:
@@ -85,7 +84,6 @@ class PostgresTraceStore(TraceStore):
     def query(self, sql: str, params=()):
         """Execute a database-independent read query."""
         return self._exec(sql, params)
-
 
     # ---- snapshots ----
     def put_snapshot(self, record: TraceRecord) -> None:
@@ -132,7 +130,7 @@ class PostgresTraceStore(TraceStore):
                 [
                     "git",
                     "-C",
-                     repo,
+                    repo,
                     "rev-list",
                     "--first-parent",
                     f"--max-count={max_walk}",
@@ -149,6 +147,7 @@ class PostgresTraceStore(TraceStore):
             if ancestor in have:
                 return self.get_snapshot(ancestor)
         return None
+
     # ---- file index ----
     def tests_covering_files(self, commit: str, files: list[str]) -> set[str]:
         out: set[str] = set()
@@ -159,6 +158,7 @@ class PostgresTraceStore(TraceStore):
             ):
                 out |= _unpack_strs(bytes(blob))
         return out
+
     def files_with_no_coverage(self, commit: str, files: list[str]) -> set[str]:
         covered = {
             r[0]
@@ -167,6 +167,7 @@ class PostgresTraceStore(TraceStore):
             )
         }
         return set(files) - covered
+
     def all_tests(self, commit: str) -> set[str]:
         out: set[str] = set()
         for (blob,) in self._exec(
@@ -174,12 +175,14 @@ class PostgresTraceStore(TraceStore):
         ):
             out |= _unpack_strs(bytes(blob))
         return out
+
     # ---- outcomes / stability / audit ----
     def put_outcomes(self, commit: str, outcomes: dict[str, tuple[str, int]]) -> None:
         for tid, (o, d) in outcomes.items():
             self._exec(
                 "INSERT INTO outcomes VALUES (?, ?, ?, ?, ?)", (commit, tid, o, d, time.time())
             )
+
     def _update_stability(self, record: TraceRecord) -> None:
         for t in record.tests.values():
             symset = {(f, s) for f, syms in t.symbols.items() for s in syms}
@@ -219,6 +222,7 @@ class PostgresTraceStore(TraceStore):
                         t.test_id,
                     ),
                 )
+
     def flaky_tests(
         self, commit: str | None = None, as_of: float | None = None
     ) -> list[tuple[str, int, int]]:
@@ -319,9 +323,7 @@ class PostgresTraceStore(TraceStore):
 
     def outcome_counts_at(self, commit: str) -> dict[str, tuple[int, int]]:
         """Per-test (fail_count, pass_count) at a commit."""
-        rows = self._exec(
-            "SELECT test_id, outcome FROM outcomes WHERE commit_hash = ?", (commit,)
-        )
+        rows = self._exec("SELECT test_id, outcome FROM outcomes WHERE commit_hash = ?", (commit,))
         counts: dict[str, list[int]] = {}
         for tid, outcome in rows:
             c = counts.setdefault(tid, [0, 0])

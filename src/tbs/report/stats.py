@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 
 def clopper_pearson_upper(misses: int, trials: int, alpha: float = 0.05) -> float | None:
     """One-sided Clopper-Pearson upper confidence bound."""
@@ -23,6 +25,7 @@ def clopper_pearson_upper(misses: int, trials: int, alpha: float = 0.05) -> floa
     if misses == 0:
         return 1.0 - alpha ** (1.0 / trials)
 
+    # ---- 纯 Python 后备（无 scipy）----
     def binom_cdf_le(k: int, n: int, p: float) -> float:
         """P[X <= k] for X ~ Binomial(n, p)."""
 
@@ -84,7 +87,59 @@ def unseen_probability_bound(n_stable_runs: int, alpha: float = 0.05) -> float:
     """
     if n_stable_runs <= 0:
         return 1.0
-    return 1.0 - alpha ** (1.0 / n_stable_runs)
+    # -expm1(log(alpha)/n)：大 n 时避免 1 - alpha^(1/n) 的相消误差
+    return -math.expm1(math.log(alpha) / n_stable_runs)
+
+
+def canary_detection_probability(n_skipped: int, n_failures: int, k: int) -> float:
+    """无放回均匀抽 K 个、其中 n_failures 个会失败时，至少发现一个的概率：
+    P = 1 - C(N-F, K)/C(N, K)（超几何）。
+    用 log-gamma/超几何实现，避免大整数组合数溢出（评审性能 #3）。
+    用于评审 #3：固定 5% 不是安全保证，应按目标检测概率反解 K。
+    """
+    if n_failures <= 0:
+        return 0.0
+    if k >= n_skipped:
+        return 1.0
+    if k <= 0 or n_failures > n_skipped:
+        return 0.0 if k <= 0 else 1.0
+    try:
+        from scipy.stats import hypergeom
+
+        return float(hypergeom.sf(0, n_skipped, n_failures, k))
+    except ImportError:
+        pass
+    # P(一个都没抽到) = C(N-F,K)/C(N,K)，对数空间计算
+    log_ratio = (
+        math.lgamma(n_skipped - n_failures + 1)
+        + math.lgamma(n_skipped - k + 1)
+        - math.lgamma(n_skipped + 1)
+        - math.lgamma(n_skipped - n_failures - k + 1)
+    )
+    return min(1.0, -math.expm1(log_ratio))
+
+
+def recall_lower_bound(caught: int, total_positives: int, alpha: float = 0.05) -> float | None:
+    """召回率的单侧 95% 下界（评审 #4：36/36 全捕获也只有约 92% 下界，
+    不能宣称普遍 100% 召回）。CP 下界 = Beta^{-1}(alpha; caught, n-caught+1)；
+    无 scipy 时用 Wilson 下界近似。"""
+    if total_positives == 0:
+        return None
+    if caught == 0:
+        return 0.0
+    try:
+        from scipy.special import betaincinv
+
+        return float(betaincinv(caught, total_positives - caught + 1, alpha))
+    except ImportError:
+        # Wilson score lower bound
+        n = total_positives
+        p = caught / n
+        z = 1.6448536269514722  # 95% one-sided
+        denom = 1 + z * z / n
+        center = (p + z * z / (2 * n)) / denom
+        margin = (z / denom) * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n))
+        return max(0.0, center - margin)
 
 
 def fisher_exact_greater(head_fail: int, head_pass: int, base_fail: int, base_pass: int) -> float:
@@ -113,22 +168,6 @@ def fisher_exact_greater(head_fail: int, head_pass: int, base_fail: int, base_pa
             continue
         p_value += math.exp(log_comb(k, x) + log_comb(n - k, n1 - x) - denom)
     return min(1.0, p_value)
-
-
-def canary_detection_probability(n: int, f: int, k: int) -> float:
-    """Probability of detecting at least one failing test."""
-    import math
-
-    if n < 0 or not 0 <= f <= n or not 0 <= k <= n:
-        raise ValueError("Invalid sampling parameters")
-
-    if f == 0 or k == 0:
-        return 0.0
-
-    if k > n - f:
-        return 1.0
-
-    return 1.0 - math.comb(n - f, k) / math.comb(n, k)
 
 
 def minimum_canary_count(n: int, f: int, target: float = 0.95) -> int:

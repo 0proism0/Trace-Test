@@ -14,8 +14,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["hypothesis", "ruff", "mypy", "pytest-xdist"]
+dev = ["hypothesis", "ruff", "mypy", "pytest-xdist", "numpy", "scipy"]
 postgres = ["pg8000"]
+ml = ["numpy", "scipy"]
 
 [project.scripts]
 tbs = "tbs.cli:main"

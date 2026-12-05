@@ -59,21 +59,70 @@ class LogisticModel:
         Xs = [self._scale(row) for row in X]
         k = len(Xs[0])
         n = len(Xs)
-        for _ in range(epochs):
-            grad_w = [0.0] * k
-            grad_b = 0.0
-            for row, label in zip(Xs, y):
-                w = pos_weight if label else 1.0
-                p = self._sigmoid(row)
-                err = (p - label) * w
+        try:
+            # 评审性能 #1：NumPy 向量化 + SciPy L-BFGS。数学目标完全相同，
+            # 但热循环进入原生代码，而不是 Python 标量循环。
+            self._fit_native(Xs, y, k, n, pos_weight, l2, epochs, lr)
+        except ImportError:
+            # 零依赖后备：纯 Python 全批量梯度下降（功能一致，较慢）
+            for _ in range(epochs):
+                grad_w = [0.0] * k
+                grad_b = 0.0
+                for row, label in zip(Xs, y):
+                    w = pos_weight if label else 1.0
+                    p = self._sigmoid(row)
+                    err = (p - label) * w
+                    for j in range(k):
+                        grad_w[j] += err * row[j]
+                    grad_b += err
                 for j in range(k):
-                    grad_w[j] += err * row[j]
-                grad_b += err
-            for j in range(k):
-                self.weights[j] -= lr * (grad_w[j] / n + l2 * self.weights[j])
-            self.bias -= lr * grad_b / n
+                    self.weights[j] -= lr * (grad_w[j] / n + l2 * self.weights[j])
+                self.bias -= lr * grad_b / n
         self.trained_at = time.time()
         self.n_examples = n
+
+    def _fit_native(self, Xs, y, k, n, pos_weight, l2, epochs, lr) -> None:
+        import numpy as np
+
+        Xn = np.asarray(Xs, dtype=float)
+        yn = np.asarray(y, dtype=float)
+        sw = np.where(yn > 0, pos_weight, 1.0)
+
+        def loss_and_grad(params):
+            w, b = params[:k], params[k]
+            z = Xn @ w + b
+            # 稳定交叉熵：logaddexp(0, z) - y*z
+            loss = np.sum(sw * (np.logaddexp(0.0, z) - yn * z)) / n + 0.5 * l2 * float(w @ w)
+            p = 1.0 / (1.0 + np.exp(-np.clip(z, -35, 35)))
+            err = (p - yn) * sw
+            grad_w = Xn.T @ err / n + l2 * w
+            grad_b = float(err.mean())
+            return loss, np.concatenate([grad_w, [grad_b]])
+
+        try:
+            from scipy.optimize import minimize
+
+            result = minimize(
+                loss_and_grad,
+                np.zeros(k + 1),
+                jac=True,
+                method="L-BFGS-B",
+                options={"maxiter": 500},
+            )
+            w, b = result.x[:k], float(result.x[k])
+        except ImportError:
+            # 仅 NumPy：向量化全批量梯度下降
+            w = np.zeros(k)
+            b = 0.0
+            for _ in range(epochs):
+                z = Xn @ w + b
+                p = 1.0 / (1.0 + np.exp(-np.clip(z, -35, 35)))
+                err = (p - yn) * sw
+                w -= lr * (Xn.T @ err / n + l2 * w)
+                b -= lr * float(err.mean())
+            b = float(b)
+        self.weights = [float(v) for v in w]
+        self.bias = float(b)
 
     def _sigmoid(self, xs: list[float]) -> float:
         z = self.bias + sum(w * v for w, v in zip(self.weights, xs))

@@ -130,8 +130,17 @@ def _cmd_audit(args: argparse.Namespace) -> int:
     # 评审 #6：flaky 测试也可能发生真回归。不能一概视为噪声——比较修改
     # 前后的失败比例，用 Fisher 精确检验判断是否显著升高。证据不足
     # （例如修改后只运行一次）时保持“未证实”分类，但不计为确定的噪声。
-    base_counts = store.outcome_counts_at(sel.snapshot_commit) if sel.snapshot_commit else {}
-    head_counts = store.outcome_counts_at(record.commit)
+    # 评审 #3（工作区 Fisher）：base 与 head 常为同一 commit，必须用时间
+    # 区分——base = 本次运行之前的该 commit 历史；head = 仅本次运行结果。
+    # 否则两组失败率永远相同，永远检不出工作区 flaky 回归。
+    base_counts = (
+        store.outcome_counts_at(sel.snapshot_commit, as_of=audit_started_at)
+        if sel.snapshot_commit
+        else {}
+    )
+    head_counts: dict[str, tuple[int, int]] = {}
+    for t in record.tests.values():  # head 只取当前运行（已在 DB 中，不重复累加）
+        head_counts[t.test_id] = (1, 0) if t.outcome in ("failed", "error") else (0, 1)
     for m in list(flaky_missed):
         bf, bp = base_counts.get(m, (0, 0))
 

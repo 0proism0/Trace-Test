@@ -160,23 +160,50 @@ def build_dataset(
     y: list[int] = []
     meta: list[tuple[str, str]] = []
 
+    # 评审 #4（身份）：按唯一 audit id 分组，而不是 range 字符串
+    # （同一 range 的重复审计不应被当作同一组的时间依据）。
     audits = store.con.execute(
-        "SELECT commit_hash, range_desc, recorded_at, prediction_time "
+        "SELECT id, commit_hash, range_desc, recorded_at, prediction_time "
         "FROM audit_log WHERE prediction_time IS NOT NULL "
         "ORDER BY prediction_time"
     ).fetchall()
-    for commit, range_desc, audited_at, prediction_time in audits:
+
+    # 评审性能 #2：历史失败计数增量构建——按 recorded_at 排序单次扫描，
+    # 而不是每个审计都全量聚合一次 outcomes。
+    all_outcomes = store.con.execute(
+        "SELECT test_id, outcome, recorded_at FROM outcomes ORDER BY recorded_at"
+    ).fetchall()
+    outcome_ptr = 0
+    running_counts: dict[str, list[int]] = {}  # test_id -> [total, fails]
+    extractor_cache: dict[tuple[str, str], FeatureExtractor] = {}
+
+    for audit_id, commit, range_desc, audited_at, prediction_time in audits:
+        while outcome_ptr < len(all_outcomes) and all_outcomes[outcome_ptr][2] < prediction_time:
+            tid, oc, _ = all_outcomes[outcome_ptr]
+            c = running_counts.setdefault(tid, [0, 0])
+            c[0] += 1
+            if oc in ("failed", "error"):
+                c[1] += 1
+            outcome_ptr += 1
+
         base = range_desc.split("..")[0]
         head = commit
         try:
-            diff = get_diff(repo, base, head)
+            if (base, head) not in extractor_cache:
+                diff = get_diff(repo, base, head)
+                # Only use information available before prediction.
+                extractor_cache[(base, head)] = FeatureExtractor(
+                    store, repo, diff, as_of=prediction_time
+                )
+            extractor = extractor_cache[(base, head)]
         except subprocess.CalledProcessError:
             continue  # range references a since-deleted branch
-        # Only use information available before prediction.
-        extractor = FeatureExtractor(store, repo, diff, as_of=prediction_time)
 
         if extractor.snapshot is None:
             continue
+        # 时间截断：增量计数天然只含 prediction_time 之前的结果
+        extractor.fail_counts = {t: (c[0], c[1]) for t, c in running_counts.items()}
+        extractor.flaky = {t for t, _, _ in store.flaky_tests(as_of=prediction_time)}
 
         outcomes: dict[str, str] = {}
         for tid, outcome in store.con.execute(
@@ -201,6 +228,8 @@ def build_dataset(
         for tid in extractor.all_test_ids():
             if tid not in outcomes:
                 continue
+            if outcomes[tid] == "skipped":
+                continue  # 评审 #4：skipped 不是负样本，直接排除
             failed = outcomes[tid] in ("failed", "error")
             if failed and (tid in flaky or tid in baseline):
                 if exclude_flaky_labels and tid in flaky:
@@ -208,5 +237,5 @@ def build_dataset(
                 failed = False  # pre-existing: not this change's fault
             X.append(extractor.features_for(tid))
             y.append(1 if failed else 0)
-            meta.append((range_desc, tid))
+            meta.append((f"audit:{audit_id}", tid))
     return X, y, meta

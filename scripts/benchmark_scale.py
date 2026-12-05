@@ -102,7 +102,9 @@ def build_repo(modules: int, tests_per: int, commits: int) -> list[str]:
     (REPO / "pkg" / "__init__.py").write_text("")
     (REPO / ".gitignore").write_text("__pycache__/\n.tbs/\n.pytest_cache/\n")
     for i in range(modules):
-        dep = (i + 1) % modules
+        # cap dependency chains: a 1000-deep import chain exceeds Python's
+        # recursion limit; small cycles keep imports shallow at any scale
+        dep = (i + 1) % min(modules, 50)
         (REPO / "pkg" / f"mod_{i:03d}.py").write_text(
             MODULE_TEMPLATE.format(i=i, dep=dep))
         (REPO / "tests" / f"test_mod_{i:03d}.py").write_text(

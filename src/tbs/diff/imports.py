@@ -12,6 +12,7 @@ commit being analyzed, not the working tree.
 from __future__ import annotations
 
 import ast
+import os
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -85,7 +86,7 @@ def list_py_files(repo: str, commit: str) -> list[str]:
     return [p for p in proc.stdout.splitlines() if p.endswith(".py")]
 
 
-def _module_to_path(module: str, py_files: set[str]) -> str | None:
+def _module_to_path(module: str, py_files: frozenset[str] | set[str]) -> str | None:
     """'app.constants' -> 'app/constants.py' (if that file exists in the commit)."""
     candidate = module.replace(".", "/") + ".py"
     if candidate in py_files:
@@ -128,7 +129,7 @@ class StaticIndex:
 
 
 def _extract_names_and_imports(
-    source: str, path: str, py_files: set[str]
+    source: str, path: str, py_files: frozenset[str] | set[str]
 ) -> tuple[dict[str, set[str]], set[str]]:
     """Returns ({name: {enclosing symbols}}, imported repo files)."""
     try:
@@ -192,6 +193,32 @@ def _extract_names_and_imports(
 # function of (repo, commit), so it is computed at most once per commit.
 _INDEX_CACHE: dict[tuple[str, str], StaticIndex] = {}
 
+# --- multiprocess parsing (10GB-scale: AST parse is CPU-bound) ---
+_WORKER_PY_FILES: frozenset[str] = frozenset()
+
+
+def _init_parse_worker(py_files: frozenset[str]) -> None:
+    global _WORKER_PY_FILES
+    _WORKER_PY_FILES = py_files
+
+
+def _parse_worker(args: tuple[str, str]) -> tuple[str, dict, set]:
+    path, source = args
+    names, imported = _extract_names_and_imports(source, path, _WORKER_PY_FILES)
+    return path, names, imported
+
+
+def _parse_all(
+    items: list[tuple[str, str]], py_files: frozenset[str], workers: int
+) -> list[tuple[str, dict, set]]:
+    if workers > 1 and len(items) > 200:
+        from multiprocessing import Pool
+
+        with Pool(workers, initializer=_init_parse_worker, initargs=(py_files,)) as pool:
+            return pool.map(_parse_worker, items, chunksize=16)
+    _init_parse_worker(py_files)
+    return [_parse_worker(a) for a in items]
+
 
 def build_static_index(repo: str, commit: str, store=None) -> StaticIndex:
     key = (str(Path(repo).resolve()), commit)
@@ -212,14 +239,12 @@ def build_static_index(repo: str, commit: str, store=None) -> StaticIndex:
             return index
 
     py_files = list_py_files(repo, commit)
-    py_set = set(py_files)
+    py_set = frozenset(py_files)
     sources = git_show_many(repo, commit, py_files)  # one batched git call
     index = StaticIndex(commit=commit, py_files=py_files)
-    for path in py_files:
-        source = sources.get(path)
-        if source is None:
-            continue
-        names, imported = _extract_names_and_imports(source, path, py_set)
+    items = [(p, s) for p in py_files if (s := sources.get(p)) is not None]
+    worker_count = min(8, os.cpu_count() or 1)
+    for path, names, imported in _parse_all(items, py_set, worker_count):
         index.imports[path] = imported
         for n, syms in names.items():
             index.references.setdefault(n, set()).update((path, s) for s in syms)

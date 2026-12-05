@@ -70,6 +70,20 @@ test runs only when a DSN is present (CI without a server skips it).
    not for laptops. Measured trigger: concurrent recorders or >1 GB of
    retained snapshots.
 
+## Measured at 1,000 modules / 8,000 tests / 200 commits (benchmark)
+
+- Recording: ~400 s per full 8,000-test snapshot (use --delta / --shard)
+- Selection: 0.2–0.25 s when a snapshot is within the 50-commit walk;
+  deep-base with hundreds of changed files: ~9 s (wide diff dominates).
+  Note: with only 3 snapshots per 200 commits, several benchmark cases
+  correctly fell back to FULL RUN (walk > 50) — per-merge `--delta`
+  recording exists precisely to avoid such gaps (fail-open, not an error)
+- Store: ~100 MB for 3 full snapshots (zlib + compact per-file index)
+- Language note: profiling showed the pure-Python training loops, not Python
+  itself, were the cost — NumPy/SciPy vectorization + batched git I/O +
+  incremental dataset building removed most of it without any rewrite.
+  See statistics-review-response-round4.md.
+
 ## What is NOT done yet (honest list)
 
 - The Postgres backend is untested against a live server in this environment

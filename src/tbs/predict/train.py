@@ -14,6 +14,7 @@ from pathlib import Path
 
 from tbs.predict.features import FEATURE_NAMES, build_dataset
 from tbs.predict.model import LogisticModel, brier_score, platt_fit
+from tbs.report.stats import recall_lower_bound
 from tbs.store.db import SQLiteTraceStore
 
 MIN_EXAMPLES = 200
@@ -38,20 +39,21 @@ def walk_forward_eval(
             ranges.append(r)
     if len(ranges) < n_folds + 1:
         n_folds = max(1, len(ranges) - 1)
+    # 评审性能 #2：预计算 range -> 位置，避免行循环里的 ranges.index
+    # （否则 O(NR)）
+    position = {r: i for i, r in enumerate(ranges)}
 
     eval_scores: list[float] = []
     eval_labels: list[int] = []
     for fold in range(1, n_folds + 1):
         cut_train = [
-            i
-            for i, (r, _) in enumerate(meta)
-            if ranges.index(r) < len(ranges) * fold // (n_folds + 1)
+            i for i, (r, _) in enumerate(meta) if position[r] < len(ranges) * fold // (n_folds + 1)
         ]
         cut_test = [
             i
             for i, (r, _) in enumerate(meta)
             if len(ranges) * fold // (n_folds + 1)
-            <= ranges.index(r)
+            <= position[r]
             < len(ranges) * (fold + 1) // (n_folds + 1)
         ]
         if not cut_train or not cut_test or sum(y[i] for i in cut_train) == 0:
@@ -99,7 +101,11 @@ def train(store: SQLiteTraceStore, repo: str, model_path: Path) -> str:
     lines.append(f"walk-forward eval: {n_eval} held-out pairs, {n_eval_pos} held-out positives")
     lines.append(f"{'tau':>7} {'selection%':>11} {'recall%':>9}")
     for p in curve:
-        lines.append(f"{p.tau:>7} {100 * p.selection_rate:>10.1f}% {100 * p.recall:>8.1f}%")
+        # 评审 #4：报告召回率的不确定度——N 个留出正样本全捕获也只有
+        # 约 1 - 0.05^(1/N) 的单侧下界，不能宣称普遍 100% 召回。
+        lb = recall_lower_bound(round(p.recall * n_eval_pos), n_eval_pos)
+        lb_str = f" (lower bound {100 * lb:.0f}%)" if lb is not None else ""
+        lines.append(f"{p.tau:>7} {100 * p.selection_rate:>10.1f}% {100 * p.recall:>8.1f}%{lb_str}")
     lines.append(
         "baseline (deterministic selector): recall 100% by "
         "construction on trace-visible changes; ML here is SHADOW "
@@ -113,6 +119,20 @@ def train(store: SQLiteTraceStore, repo: str, model_path: Path) -> str:
     for r, _ in meta:
         if r not in ranges:
             ranges.append(r)
+    if len(ranges) < 6:
+        # 评审 #4：审计组太少时不做假独立校准——分组不足就没有独立
+        # 校准/评估可言，直接训练最终模型并明确标注未校准。
+        lines.append(
+            f"only {len(ranges)} audit groups (< 6): skipping "
+            f"Platt calibration — no independent cal/eval possible; "
+            f"model is UNCALIBRATED"
+        )
+        model = LogisticModel(len(FEATURE_NAMES), FEATURE_NAMES)
+        model.fit(X, y)
+        model_path.parent.mkdir(parents=True, exist_ok=True)
+        model_path.write_text(model.to_json())
+        lines.append(f"model saved to {model_path} ({len(X)} examples)")
+        return "\n".join(lines)
     n_train = max(1, int(len(ranges) * 0.6))
     n_cal = max(1, int(len(ranges) * 0.2))
     train_ranges = set(ranges[:n_train])

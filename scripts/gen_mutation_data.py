@@ -94,7 +94,12 @@ def main() -> int:
     git("checkout", "-q", "main")
     store = SQLiteTraceStore(FIXTURE / ".tbs" / "traces.db")
 
-    # ensure a fresh snapshot at base exists
+    # 评审 #4：先建立基线快照。没有它，选择器回退 full-run、审计没有
+    # prediction_time 对照，build_dataset 得到空训练集（脚本却显示成功）。
+    if store.nearest_snapshot(str(FIXTURE), "HEAD") is None:
+        print("no baseline snapshot -> recording full suite first", flush=True)
+        store.put_snapshot(run_and_record(str(FIXTURE), python=sys.executable))
+
     made = 0
     attempts = 0
     while made < args.n and attempts < args.n * 3:
