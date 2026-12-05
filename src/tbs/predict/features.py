@@ -90,6 +90,14 @@ class FeatureExtractor:
         self.diff = diff
         self.df = diff_features(repo, diff)
         self.snapshot = store.nearest_snapshot(repo, diff.base)
+
+        # Reject snapshots recorded after the prediction cutoff.
+        if (
+            as_of is not None
+            and self.snapshot is not None
+            and self.snapshot.recorded_at >= as_of
+        ):
+            self.snapshot = None
         # per-test history aggregates — 严格时间截断
         self.fail_counts: dict[str, tuple[int, int]] = {}
         time_filter = "WHERE recorded_at < ?" if as_of is not None else ""
@@ -155,31 +163,43 @@ def build_dataset(
     X: list[list[float]] = []
     y: list[int] = []
     meta: list[tuple[str, str]] = []
-    flaky = {t for t, _, _ in store.flaky_tests()}
+
 
     audits = store.con.execute(
-        "SELECT commit_hash, range_desc, recorded_at FROM audit_log ORDER BY recorded_at"
+        "SELECT commit_hash, range_desc, recorded_at, prediction_time "
+        "FROM audit_log WHERE prediction_time IS NOT NULL "
+        "ORDER BY prediction_time"
     ).fetchall()
-    for commit, range_desc, audited_at in audits:
+    for commit, range_desc, audited_at, prediction_time in audits:
         base = range_desc.split("..")[0]
-        head = range_desc.split("..")[-1] or "HEAD"
+        head = commit
         try:
             diff = get_diff(repo, base, head)
         except subprocess.CalledProcessError:
             continue  # range references a since-deleted branch
-        # 以审计发生时刻为时间截点，防止该次运行自身的结果进入特征
-        extractor = FeatureExtractor(store, repo, diff, as_of=audited_at)
+        # Only use information available before prediction.
+        extractor = FeatureExtractor(store, repo, diff, as_of=prediction_time)
+
         if extractor.snapshot is None:
             continue
+
         outcomes: dict[str, str] = {}
         for tid, outcome in store.con.execute(
-            "SELECT test_id, outcome FROM outcomes WHERE commit_hash = ? ORDER BY recorded_at",
-            (commit,),
+            "SELECT test_id, outcome FROM outcomes "
+            "WHERE commit_hash = ? "
+            "AND recorded_at >= ? AND recorded_at <= ? "
+            "ORDER BY recorded_at",
+            (commit, prediction_time, audited_at),
         ):
             outcomes[tid] = outcome
+
         if not outcomes:
             continue
-        baseline = store.failing_tests_at(base, repo=repo)
+        flaky = extractor.flaky
+        baseline = store.failing_tests_at(
+            base,
+            as_of=prediction_time,
+        )
         for tid in extractor.all_test_ids():
             if tid not in outcomes:
                 continue
