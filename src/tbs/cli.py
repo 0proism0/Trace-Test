@@ -132,9 +132,19 @@ def _cmd_audit(args: argparse.Namespace) -> int:
     head_counts = store.outcome_counts_at(record.commit)
     for m in list(flaky_missed):
         bf, bp = base_counts.get(m, (0, 0))
+
         hf, hp = head_counts.get(m, (0, 0))
+
+        # Include the current observation before Fisher's test.
+        current = record.tests[m].outcome
+        if current in ("failed", "error"):
+            hf += 1
+        elif current == "passed":
+            hp += 1
+
         if hf == 0:
             continue
+
         p = fisher_exact_greater(hf, hp, bf, bp)
         base_rate = bf / (bf + bp) if (bf + bp) else 0.0
         head_rate = hf / (hf + hp)
@@ -215,10 +225,6 @@ def _cmd_stats(args: argparse.Namespace) -> int:
             multi = [(t, r, j) for t, r, j in vol if r > 1]
             if multi:
                 unstable = [(t, r, j) for t, r, j in multi if j < 0.9]
-                # 评审 #7：不能用所有测试中的最大运行次数——运行次数少的
-                # 测试需要各自（更保守）的上界；这里按各自 runs 计算并取
-                # 最保守（最小 runs）作为总体口径。
-                min_runs = min(r for _, r, _ in multi)
                 out.append(
                     f"trace stability at {snap.commit[:8]}: "
                     f"{len(multi)} test(s) with >1 run, "
@@ -228,12 +234,15 @@ def _cmd_stats(args: argparse.Namespace) -> int:
                     out.append(f"  {tid}  runs={r} jaccard={j:.3f}")
                 # 评审 #2：轨迹相同 ≠ 依赖找全。1% 的依赖 10 次不出现的
                 # 概率约 90%；未观测概率上界随运行次数下降（约 3/n）。
-                out.append(
-                    f"  note: Jaccard=1 does NOT prove complete dependencies. "
-                    f"after >= {min_runs} runs per test (per-test bounds vary), "
-                    f"an unseen dependency's probability bound is <= "
-                    f"{unseen_probability_bound(min_runs):.2%} (95% one-sided)"
-                )
+                out.append("  note: Jaccard=1 does NOT prove complete dependencies.")
+                for tid, runs, jaccard in vol:
+                    bound = unseen_probability_bound(runs)
+                    out.append(
+                        f"  {tid}: runs={runs}, "
+                        f"Jaccard={jaccard:.3f}, "
+                        f"fixed unseen dependency upper bound="
+                        f"{bound:.2%} (95% one-sided, assuming IID runs)"
+                    )
             else:
                 out.append("trace stability: only single-run data (use `tbs record --repeat 5`)")
     store.close()

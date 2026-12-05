@@ -4,42 +4,58 @@ from __future__ import annotations
 
 
 def clopper_pearson_upper(misses: int, trials: int, alpha: float = 0.05) -> float | None:
-    """One-sided Clopper-Pearson upper confidence bound on the false-skip rate.
+    """One-sided Clopper-Pearson upper confidence bound."""
+    import math
 
-    With 0 misses in n audits this is 1 - alpha^(1/n) (the 'rule of three'
-    generalization): you need ~3,000 clean audits to claim <= 0.1%.
-    Pure-python bisection on the binomial tail — no scipy needed.
-    """
+    # Validate inputs
+    if trials < 0 or misses < 0 or misses > trials:
+        raise ValueError("Invalid number of trials or misses")
+
+    if not 0 < alpha < 1:
+        raise ValueError("Invalid alpha")
+
+    # Boundary cases
     if trials == 0:
         return None
     if misses >= trials:
         return 1.0  # 全部审计都有遗漏：上界为 1，而不是 log(0) 崩溃
+
     if misses == 0:
         return 1.0 - alpha ** (1.0 / trials)
 
     def binom_cdf_le(k: int, n: int, p: float) -> float:
-        """P[X <= k] for X ~ Binomial(n, p), computed in log space."""
-        import math
+        """P[X <= k] for X ~ Binomial(n, p)."""
+
+        if p <= 0:
+            return 1.0
+
+        if p >= 1:
+            return 1.0 if k >= n else 0.0
 
         p = min(max(p, 1e-12), 1.0 - 1e-12)  # 防止 log(0)
         total = 0.0
+
         for i in range(k + 1):
             total += math.exp(
                 math.lgamma(n + 1)
                 - math.lgamma(i + 1)
                 - math.lgamma(n - i + 1)
                 + i * math.log(p)
-                + (n - i) * math.log(1 - p)
+                + (n - i) * math.log1p(-p)
             )
+
         return total
 
     lo, hi = misses / trials, 1.0
-    for _ in range(60):  # bisection: find p where P[X <= misses | p] = alpha
+
+    for _ in range(60):
         mid = (lo + hi) / 2
+
         if binom_cdf_le(misses, trials, mid) > alpha:
             lo = mid
         else:
             hi = mid
+
     return (lo + hi) / 2
 
 
@@ -97,3 +113,44 @@ def fisher_exact_greater(head_fail: int, head_pass: int, base_fail: int, base_pa
             continue
         p_value += math.exp(log_comb(k, x) + log_comb(n - k, n1 - x) - denom)
     return min(1.0, p_value)
+
+
+def canary_detection_probability(n: int, f: int, k: int) -> float:
+    """Probability of detecting at least one failing test."""
+    import math
+
+    if n < 0 or not 0 <= f <= n or not 0 <= k <= n:
+        raise ValueError("Invalid sampling parameters")
+
+    if f == 0 or k == 0:
+        return 0.0
+
+    if k > n - f:
+        return 1.0
+
+    return 1.0 - math.comb(n - f, k) / math.comb(n, k)
+
+
+def minimum_canary_count(n: int, f: int, target: float = 0.95) -> int:
+    """Minimum sample size for a target detection probability."""
+
+    if n < 0 or not 0 <= f <= n:
+        raise ValueError("Invalid sampling parameters")
+
+    if not 0 < target <= 1:
+        raise ValueError("Invalid target probability")
+
+    if f == 0:
+        raise ValueError("No failing tests to detect")
+
+    lo, hi = 0, n
+
+    while lo < hi:
+        mid = (lo + hi) // 2
+
+        if canary_detection_probability(n, f, mid) >= target:
+            hi = mid
+        else:
+            lo = mid + 1
+
+    return lo
