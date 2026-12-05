@@ -480,6 +480,10 @@ class SQLiteTraceStore(TraceStore):
                 (commit, sqlite3.Binary(zlib.compress(json.dumps(payload).encode()))),
             )
 
+    def query(self, sql: str, params=()):
+        """Execute a database-independent read query."""
+        return self.con.execute(sql, tuple(params)).fetchall()
+
     def close(self) -> None:
         self.con.close()
 

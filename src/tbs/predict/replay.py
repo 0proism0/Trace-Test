@@ -53,10 +53,9 @@ def _latest_outcomes(
     if audited_at is not None:
         query += " AND recorded_at <= ?"
         params.append(audited_at)
+    query += " ORDER BY recorded_at"
 
-    query += " ORDER BY recorded_at, rowid"
-
-    rows = store.con.execute(query, params).fetchall()
+    rows = store.query(query, params)
 
     latest: dict[str, str] = {}
     for tid, outcome in rows:
@@ -71,16 +70,22 @@ def replay(
     """Replay audited ranges using historical information."""
     report = ReplayReport()
 
-    audits = store.con.execute(
+    audits = store.query(
         "SELECT commit_hash, range_desc, recorded_at, prediction_time "
         "FROM audit_log WHERE prediction_time IS NOT NULL "
         "ORDER BY prediction_time"
-    ).fetchall()
+    )
 
     for commit, range_desc, audited_at, prediction_time in audits:
         try:
             base = range_desc.split("..")[0]
             head = commit
+
+            base = subprocess.check_output(
+                ["git", "-C", repo, "rev-parse", "--verify", base],
+                text=True,
+            ).strip()
+
             diff = get_diff(repo, base, head)
 
             snapshot = store.nearest_snapshot(repo, diff.base)
@@ -97,7 +102,7 @@ def replay(
                 report.errors.append(f"{range_desc}: no audit outcomes")
                 continue
 
-            baseline_failures = store.failing_tests_at(diff.base, repo=repo, as_of=prediction_time)
+            baseline_failures = store.failing_tests_at(diff.base, as_of=prediction_time)
 
             sel = select(
                 diff,

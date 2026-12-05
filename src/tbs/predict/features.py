@@ -98,8 +98,10 @@ class FeatureExtractor:
         self.fail_counts: dict[str, tuple[int, int]] = {}
         time_filter = "WHERE recorded_at < ?" if as_of is not None else ""
         params = (as_of,) if as_of is not None else ()
-        for tid, total, fails in store.con.execute(
-            f"SELECT test_id, COUNT(*), SUM(outcome IN ('failed','error')) "
+
+        for tid, total, fails in store.query(
+            "SELECT test_id, COUNT(*), "
+            "SUM(CASE WHEN outcome IN ('failed','error') THEN 1 ELSE 0 END) "
             f"FROM outcomes {time_filter} GROUP BY test_id",
             params,
         ):
@@ -190,7 +192,12 @@ def build_dataset(
         head = commit
         try:
             if (base, head) not in extractor_cache:
-                diff = get_diff(repo, base, head)
+                # 远端改进：先 rev-parse --verify 解析符号 base
+                base_resolved = subprocess.check_output(
+                    ["git", "-C", repo, "rev-parse", "--verify", base],
+                    text=True,
+                ).strip()
+                diff = get_diff(repo, base_resolved, head)
                 # Only use information available before prediction.
                 extractor_cache[(base, head)] = FeatureExtractor(
                     store, repo, diff, as_of=prediction_time
@@ -206,7 +213,7 @@ def build_dataset(
         extractor.flaky = {t for t, _, _ in store.flaky_tests(as_of=prediction_time)}
 
         outcomes: dict[str, str] = {}
-        for tid, outcome in store.con.execute(
+        for tid, outcome in store.query(
             "SELECT test_id, outcome FROM outcomes "
             "WHERE commit_hash = ? "
             "AND recorded_at >= ? AND recorded_at <= ? "
@@ -222,7 +229,6 @@ def build_dataset(
         # 否则基线失败被错误置空。
         baseline = store.failing_tests_at(
             base,
-            repo=repo,
             as_of=prediction_time,
         )
         for tid in extractor.all_test_ids():
