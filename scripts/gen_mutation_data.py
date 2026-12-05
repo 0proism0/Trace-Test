@@ -118,22 +118,63 @@ def main() -> int:
         for pyc in FIXTURE.rglob("__pycache__"):
             subprocess.run(["rm", "-rf", str(pyc)], check=False)
 
-        started = time.time()   # 截点：本次运行开始之前（防特征泄漏）
-        record = run_and_record(str(FIXTURE), python=sys.executable)
+
+        prediction_time = time.time()
+
+        base_commit = subprocess.check_output(
+            ["git", "-C", str(FIXTURE), "rev-parse", "main"],
+            text=True,
+        ).strip()
+
+        head_commit = subprocess.check_output(
+            ["git", "-C", str(FIXTURE), "rev-parse", "HEAD"],
+            text=True,
+        ).strip()
+
+        diff = get_diff(str(FIXTURE), base_commit, head_commit)
+
+        sel = select(
+            diff, store, repo=str(FIXTURE),
+            canary_rate=0.0, seed=42
+        )
+
+        baseline = store.failing_tests_at(
+            base_commit, as_of=prediction_time
+        )
+
+        flaky = {
+            t for t, _, _ in
+            store.flaky_tests(as_of=prediction_time)
+        }
+
+        record = run_and_record(
+            str(FIXTURE), python=sys.executable
+        )
+
         store.put_outcomes(record.commit, {
-            t.test_id: (t.outcome, t.duration_ms) for t in record.tests.values()
+            t.test_id: (t.outcome, t.duration_ms)
+            for t in record.tests.values()
         })
-        diff = get_diff(str(FIXTURE), "main", branch)
-        sel = select(diff, store, repo=str(FIXTURE), canary_rate=0.0, seed=42)
-        failures = {t.test_id for t in record.tests.values()
-                    if t.outcome in ("failed", "error")}
-        baseline = store.failing_tests_at("main", repo=str(FIXTURE))
-        flaky = {t for t, _, _ in store.flaky_tests()}
-        missed = sorted(failures - set(sel.tests) - baseline - flaky) \
+
+        failures = {
+            t.test_id for t in record.tests.values()
+            if t.outcome in ("failed", "error")
+        }
+
+        missed = (
+            sorted(failures - set(sel.tests) - baseline - flaky)
             if not sel.full_run else []
-        store.put_audit(record.commit, f"main..{branch}", sel.full_run,
-                        len(sel.tests), len(failures), missed,
-                        recorded_at=started)
+        )
+
+        store.put_audit(
+            record.commit,
+            f"{base_commit}..{head_commit}",
+            sel.full_run,
+            len(record.tests) if sel.full_run else len(sel.tests),
+            len(failures),
+            missed,
+            prediction_time=prediction_time,
+        )
         n_fail = len(failures - baseline - flaky)
         print(f"[{made + 1}/{args.n}] {branch}: {rel}: {desc} "
               f"-> {n_fail} failing, {len(sel.tests)} selected, "
