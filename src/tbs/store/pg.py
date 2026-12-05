@@ -43,7 +43,9 @@ CREATE TABLE IF NOT EXISTS audit_log (
     full_run INTEGER NOT NULL, selected_count INTEGER NOT NULL,
     failure_count INTEGER NOT NULL, missed_json TEXT NOT NULL,
     flaky_missed_json TEXT NOT NULL DEFAULT '[]',
-    recorded_at DOUBLE PRECISION NOT NULL);
+    recorded_at DOUBLE PRECISION NOT NULL, prediction_time DOUBLE PRECISION);
+ALTER TABLE audit_log ADD COLUMN IF NOT EXISTS prediction_time DOUBLE PRECISION;
+ALTER TABLE audit_log ADD COLUMN IF NOT EXISTS flaky_missed_json TEXT NOT NULL DEFAULT '[]';
 CREATE TABLE IF NOT EXISTS index_cache (
     commit_hash TEXT PRIMARY KEY, payload BYTEA NOT NULL);
 """
@@ -62,18 +64,28 @@ class PostgresTraceStore(TraceStore):
             database=u.path.lstrip("/"),
         )
         self.con.autocommit = True
-        with self.con.cursor() as cur:
-            cur.execute(_DDL)
+        for statement in _DDL.split(";"):
+            if statement.strip():
+                self._exec(statement)
 
     # pg8000 uses %s; keep SQL in the SQLite-ish style for readability
     @staticmethod
     def _q(sql: str) -> str:
         return sql.replace("?", "%s")
 
+
     def _exec(self, sql: str, params=()):
-        with self.con.cursor() as cur:
-            cur.execute(self._q(sql), params)
+        cur = self.con.cursor()
+        try:
+            cur.execute(self._q(sql), tuple(params))
             return cur.fetchall() if cur.description else []
+        finally:
+            cur.close()
+
+    def query(self, sql: str, params=()):
+        """Execute a database-independent read query."""
+        return self._exec(sql, params)
+
 
     # ---- snapshots ----
     def put_snapshot(self, record: TraceRecord) -> None:
@@ -120,7 +132,7 @@ class PostgresTraceStore(TraceStore):
                 [
                     "git",
                     "-C",
-                    repo,
+                     repo,
                     "rev-list",
                     "--first-parent",
                     f"--max-count={max_walk}",
@@ -137,7 +149,6 @@ class PostgresTraceStore(TraceStore):
             if ancestor in have:
                 return self.get_snapshot(ancestor)
         return None
-
     # ---- file index ----
     def tests_covering_files(self, commit: str, files: list[str]) -> set[str]:
         out: set[str] = set()
@@ -148,7 +159,6 @@ class PostgresTraceStore(TraceStore):
             ):
                 out |= _unpack_strs(bytes(blob))
         return out
-
     def files_with_no_coverage(self, commit: str, files: list[str]) -> set[str]:
         covered = {
             r[0]
@@ -157,7 +167,6 @@ class PostgresTraceStore(TraceStore):
             )
         }
         return set(files) - covered
-
     def all_tests(self, commit: str) -> set[str]:
         out: set[str] = set()
         for (blob,) in self._exec(
@@ -165,14 +174,12 @@ class PostgresTraceStore(TraceStore):
         ):
             out |= _unpack_strs(bytes(blob))
         return out
-
     # ---- outcomes / stability / audit ----
     def put_outcomes(self, commit: str, outcomes: dict[str, tuple[str, int]]) -> None:
         for tid, (o, d) in outcomes.items():
             self._exec(
                 "INSERT INTO outcomes VALUES (?, ?, ?, ?, ?)", (commit, tid, o, d, time.time())
             )
-
     def _update_stability(self, record: TraceRecord) -> None:
         for t in record.tests.values():
             symset = {(f, s) for f, syms in t.symbols.items() for s in syms}
@@ -212,16 +219,25 @@ class PostgresTraceStore(TraceStore):
                         t.test_id,
                     ),
                 )
-
-    def flaky_tests(self, commit: str | None = None):
-        q = (
-            "SELECT test_id, SUM(outcome = 'passed'), "
-            "SUM(outcome IN ('failed','error')) FROM outcomes "
-        )
-        params: tuple = ()
+    def flaky_tests(
+        self, commit: str | None = None, as_of: float | None = None
+    ) -> list[tuple[str, int, int]]:
+        where: list[str] = []
+        params: list = []
         if commit:
-            q += "WHERE commit_hash = ? "
-            params = (commit,)
+            where.append("commit_hash = ?")
+            params.append(commit)
+        if as_of is not None:
+            where.append("recorded_at < ?")
+            params.append(as_of)
+        q = (
+            "SELECT test_id, "
+            "SUM(CASE WHEN outcome = 'passed' THEN 1 ELSE 0 END), "
+            "SUM(CASE WHEN outcome IN ('failed','error') THEN 1 ELSE 0 END) "
+            "FROM outcomes "
+        )
+        if where:
+            q += "WHERE " + " AND ".join(where) + " "
         q += "GROUP BY commit_hash, test_id"
         agg: dict[str, list[int]] = {}
         for tid, p, f in self._exec(q, params):
@@ -251,11 +267,12 @@ class PostgresTraceStore(TraceStore):
         failure_count: int,
         missed: list[str],
         flaky_missed: list[str] | None = None,
+        prediction_time: float | None = None,
     ) -> None:
         self._exec(
             "INSERT INTO audit_log (commit_hash, range_desc, full_run, "
             "selected_count, failure_count, missed_json, flaky_missed_json, "
-            "recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            "recorded_at, prediction_time) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 commit,
                 range_desc,
@@ -265,6 +282,7 @@ class PostgresTraceStore(TraceStore):
                 json.dumps(sorted(missed)),
                 json.dumps(sorted(flaky_missed or [])),
                 time.time(),
+                prediction_time,
             ),
         )
 
@@ -275,21 +293,43 @@ class PostgresTraceStore(TraceStore):
         return len(rows), n_with_miss, total
 
     def failing_tests_at(
-        self, commit: str, repo: str | None = None, max_walk: int = 50
+        self,
+        commit: str,
+        repo: str | None = None,
+        max_walk: int = 50,
+        as_of: float | None = None,
     ) -> set[str]:
+        """Return failures known before the specified cutoff."""
         target = commit
-        if repo is not None:
+        if repo is not None and as_of is None:
             snap = self.nearest_snapshot(repo, commit, max_walk)
             if snap is None:
                 return set()
             target = snap.commit
+        query = "SELECT test_id, outcome FROM outcomes WHERE commit_hash = ?"
+        params: list = [target]
+        if as_of is not None:
+            query += " AND recorded_at < ?"
+            params.append(as_of)
+        query += " ORDER BY recorded_at"
         latest: dict[str, str] = {}
-        for tid, outcome in self._exec(
-            "SELECT test_id, outcome FROM outcomes WHERE commit_hash = ? ORDER BY recorded_at",
-            (target,),
-        ):
+        for tid, outcome in self._exec(query, params):
             latest[tid] = outcome
         return {tid for tid, o in latest.items() if o in ("failed", "error")}
+
+    def outcome_counts_at(self, commit: str) -> dict[str, tuple[int, int]]:
+        """Per-test (fail_count, pass_count) at a commit."""
+        rows = self._exec(
+            "SELECT test_id, outcome FROM outcomes WHERE commit_hash = ?", (commit,)
+        )
+        counts: dict[str, list[int]] = {}
+        for tid, outcome in rows:
+            c = counts.setdefault(tid, [0, 0])
+            if outcome in ("failed", "error"):
+                c[0] += 1
+            elif outcome == "passed":
+                c[1] += 1
+        return {tid: (f, p) for tid, (f, p) in counts.items()}
 
     # ---- cache / retention ----
     def get_cached_index(self, commit: str) -> dict | None:
