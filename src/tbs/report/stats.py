@@ -3,19 +3,21 @@
 from __future__ import annotations
 
 
-def clopper_pearson_upper(misses: int, trials: int, alpha: float = 0.05) -> float | None:
-    """One-sided Clopper-Pearson upper confidence bound on the false-skip rate.
 
-    With 0 misses in n audits this is 1 - alpha^(1/n) (the 'rule of three'
-    generalization): you need ~3,000 clean audits to claim <= 0.1%.
-    Pure-python bisection on the binomial tail — no scipy needed.
-    """
+def clopper_pearson_upper(
+    misses: int, trials: int, alpha: float = 0.05
+) -> float | None:
+    """One-sided Clopper-Pearson upper confidence bound."""
+    import math
+
+    # Validate inputs
     if trials < 0 or misses < 0 or misses > trials:
         raise ValueError("Invalid number of trials or misses")
 
     if not 0 < alpha < 1:
         raise ValueError("Invalid alpha")
 
+    # Boundary cases
     if trials == 0:
         return None
 
@@ -24,29 +26,39 @@ def clopper_pearson_upper(misses: int, trials: int, alpha: float = 0.05) -> floa
 
     if misses == 0:
         return 1.0 - alpha ** (1.0 / trials)
-    
-def binom_cdf_le(k: int, n: int, p: float) -> float:
-        """P[X <= k] for X ~ Binomial(n, p), computed in log space."""
-        import math
+
+    def binom_cdf_le(k: int, n: int, p: float) -> float:
+        """P[X <= k] for X ~ Binomial(n, p)."""
+
+        if p <= 0:
+            return 1.0
+
+        if p >= 1:
+            return 1.0 if k >= n else 0.0
 
         total = 0.0
+
         for i in range(k + 1):
             total += math.exp(
                 math.lgamma(n + 1)
                 - math.lgamma(i + 1)
                 - math.lgamma(n - i + 1)
                 + i * math.log(p)
-                + (n - i) * math.log(1 - p)
+                + (n - i) * math.log1p(-p)
             )
+
         return total
 
     lo, hi = misses / trials, 1.0
-    for _ in range(60):  # bisection: find p where P[X <= misses | p] = alpha
+
+    for _ in range(60):
         mid = (lo + hi) / 2
+
         if binom_cdf_le(misses, trials, mid) > alpha:
             lo = mid
         else:
             hi = mid
+
     return (lo + hi) / 2
 
 
