@@ -106,23 +106,40 @@ def train(store: SQLiteTraceStore, repo: str, model_path: Path) -> str:
         "ONLY (PLAN §4.7) — it ranks, it does not decide."
     )
 
-    # 评审 #5：用时间有序的最后 20% 数据做 Platt 概率校准（该部分不参与
-    # 基模型训练），使加权输出可解释为概率。校准前后用 Brier 分数对比。
-    split = max(1, int(len(X) * 0.8))
+    # 评审 #4（第二轮）：校准与评估必须独立，且按“审计”分组切分，
+    # 防止同一次审计的行同时出现在训练与校准两侧。
+    # 时间有序三段：60% 训练基模型 / 20% 拟合 Platt / 20% 独立评估。
+    ranges: list[str] = []
+    for r, _ in meta:
+        if r not in ranges:
+            ranges.append(r)
+    n_train = max(1, int(len(ranges) * 0.6))
+    n_cal = max(1, int(len(ranges) * 0.2))
+    train_ranges = set(ranges[:n_train])
+    cal_ranges = set(ranges[n_train : n_train + n_cal])
+    eval_ranges = set(ranges[n_train + n_cal :])
+
+    def idx(groups: set[str]) -> list[int]:
+        return [i for i, (r, _) in enumerate(meta) if r in groups]
+
+    ti, ci, ei = idx(train_ranges), idx(cal_ranges), idx(eval_ranges)
     base = LogisticModel(len(FEATURE_NAMES), FEATURE_NAMES)
-    base.fit(X[:split], y[:split])
-    cal_X, cal_y = X[split:], y[split:]
-    raw = [base.predict_proba(x) for x in cal_X]
-    base.calibration = platt_fit(raw, cal_y)
-    calibrated = [base.predict_proba(x) for x in cal_X]
-    lines.append(
-        f"calibration (Platt, last 20% time-ordered): "
-        f"Brier raw={brier_score(raw, cal_y):.4f} -> "
-        f"calibrated={brier_score(calibrated, cal_y):.4f}; "
-        f"mean P(fail) raw={sum(raw) / max(len(raw), 1):.4f} -> "
-        f"{sum(calibrated) / max(len(calibrated), 1):.4f} "
-        f"(observed {sum(cal_y) / max(len(cal_y), 1):.4f})"
-    )
+    base.fit([X[i] for i in ti], [y[i] for i in ti])
+    raw_cal = [base.predict_proba(X[i]) for i in ci]
+    base.calibration = platt_fit(raw_cal, [y[i] for i in ci])
+    # 独立评估集：既未参与训练，也未参与校准拟合
+    raw_eval = [base.predict_proba(X[i]) for i in ei]
+    y_eval = [y[i] for i in ei]
+    cal_eval = [base.predict_proba(X[i]) for i in ei]
+    if ei:
+        lines.append(
+            f"calibration (Platt, grouped by audit: 60/20/20 time-ordered): "
+            f"Brier on INDEPENDENT eval raw={brier_score(raw_eval, y_eval):.4f} -> "
+            f"calibrated={brier_score(cal_eval, y_eval):.4f}; "
+            f"mean P(fail) raw={sum(raw_eval) / len(raw_eval):.4f} -> "
+            f"{sum(cal_eval) / len(cal_eval):.4f} "
+            f"(observed {sum(y_eval) / len(y_eval):.4f})"
+        )
     model = base
     model_path.parent.mkdir(parents=True, exist_ok=True)
     model_path.write_text(model.to_json())

@@ -260,7 +260,7 @@ def _select_delete_rename(ctx: _Ctx, c, add, notes) -> None:
     importers = idx.importers_of(dead, transitive_depth=2)
     targets |= ctx.tests_touching_files(importers)
     if targets:
-        add(targets, f"R3: {c.status} of {c.path} -> coverers + importer closure")
+        add(targets, f"R3: {c.status} of {c.path} -> coverers + importers (depth<=2)")
     else:
         notes.append(f"R3/R5: {c.status} file {c.path} unknown to traces -> select all")
         add(ctx.all_tests, f"R3: {c.status} of untraced file {c.path}")
@@ -307,7 +307,7 @@ def _select_modified(ctx: _Ctx, c, add, notes) -> None:
             # changed code runs at import time (class body / config dict) —
             # the collection-time blind spot, one level down. Post-mortem
             # 0001: fall back to static references on the changed member
-            # names, then to the importer closure. Never silently skip.
+            # names, then to the importers (depth<=2). Never silently skip.
             member_names = change.changed_names_by_symbol.get(sym, set())
             handled = False
             if member_names:
@@ -327,11 +327,13 @@ def _select_modified(ctx: _Ctx, c, add, notes) -> None:
                     handled = True
             if not handled and member_names:
                 # members changed but nobody references them by name: stay
-                # conservative via importer closure of the file
+                # conservative via importers (depth<=2) of the file
                 importers = ctx.static_index().importers_of(c.path, transitive_depth=2)
                 targets = ctx.tests_touching_files(importers)
                 if targets:
-                    add(targets, f"R6: import-time change in {c.path}:{sym} -> importer closure")
+                    add(
+                        targets, f"R6: import-time change in {c.path}:{sym} -> importers (depth<=2)"
+                    )
                     handled = True
             if not handled:
                 notes.append(
@@ -378,7 +380,7 @@ def _select_module_level(ctx: _Ctx, c, change, add, notes) -> None:
         importers = idx.importers_of(c.path, transitive_depth=2)
         targets = ctx.tests_touching_files(importers)
         if targets:
-            add(targets, f"R6: module-level change in {c.path} -> importer closure")
+            add(targets, f"R6: module-level change in {c.path} -> importers (depth<=2)")
         else:
             notes.append(f"R6: module-level change in {c.path}, no importers found -> select all")
             add(ctx.all_tests, f"R6: untraced module-level change in {c.path}")

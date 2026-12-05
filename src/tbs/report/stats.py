@@ -12,6 +12,8 @@ def clopper_pearson_upper(misses: int, trials: int, alpha: float = 0.05) -> floa
     """
     if trials == 0:
         return None
+    if misses >= trials:
+        return 1.0  # 全部审计都有遗漏：上界为 1，而不是 log(0) 崩溃
     if misses == 0:
         return 1.0 - alpha ** (1.0 / trials)
 
@@ -19,6 +21,7 @@ def clopper_pearson_upper(misses: int, trials: int, alpha: float = 0.05) -> floa
         """P[X <= k] for X ~ Binomial(n, p), computed in log space."""
         import math
 
+        p = min(max(p, 1e-12), 1.0 - 1e-12)  # 防止 log(0)
         total = 0.0
         for i in range(k + 1):
             total += math.exp(

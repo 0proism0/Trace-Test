@@ -51,7 +51,10 @@ class LogisticModel:
         n_pos = sum(y)
         n_neg = len(y) - n_pos
         if pos_weight is None:
-            pos_weight = (n_neg / n_pos) if n_pos else 1.0
+            # 评审 #5：n_neg=0 时 n_neg/n_pos=0，正样本权重为零会使模型
+            # 完全停止学习（参数恒为零、输出恒为 0.5）。全正/全负样本时
+            # 退化为等权训练。
+            pos_weight = (n_neg / n_pos) if (n_pos and n_neg) else 1.0
         self._fit_scaler(X)
         Xs = [self._scale(row) for row in X]
         k = len(Xs[0])

@@ -69,7 +69,8 @@ def record(
                         duration_ms_total=0,
                         tests=prev.tests,
                     )
-                    store.put_snapshot(inherited)
+                    # 评审 #6：继承的快照不是新的执行证据
+                    store.put_snapshot(inherited, executed=set())
                     return DeltaStats(
                         "delta", 0, len(prev.tests), head, int((time.monotonic() - start) * 1000)
                     )
@@ -82,7 +83,8 @@ def record(
                     duration_ms_total=fresh.duration_ms_total,
                     tests={**prev.tests, **fresh.tests},  # fresh overrides stale
                 )
-                store.put_snapshot(merged)
+                # 只有 fresh 里的测试是真实执行；继承部分不计入运行证据
+                store.put_snapshot(merged, executed=set(fresh.tests))
                 return DeltaStats(
                     "delta",
                     len(fresh.tests),

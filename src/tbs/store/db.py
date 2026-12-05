@@ -85,17 +85,24 @@ class SQLiteTraceStore(TraceStore):
                     "ALTER TABLE audit_log ADD COLUMN flaky_missed_json TEXT NOT NULL DEFAULT '[]'"
                 )
 
-    def put_snapshot(self, record: TraceRecord) -> None:
+    def put_snapshot(self, record: TraceRecord, executed: set[str] | None = None) -> None:
         """Store a snapshot. If one already exists for this commit, MERGE by
         union (Phase 3): the stored trace is the union of all recording runs,
         which can only over-select — safe by construction. Per-test stability
-        (Jaccard across runs) is tracked in test_stability."""
+        (Jaccard across runs) is tracked in test_stability.
+
+        executed（评审 #6）：只有真正执行过的测试才能计入原始运行证据
+        （trace_runs / test_stability / outcomes）。None 表示全部为新执行；
+        delta 继承的快照传 executed=set() 或仅含新录测试的子集，
+        防止继承记录被当成独立执行证据。
+        """
+        fresh = set(record.tests) if executed is None else executed
         existing = self.get_snapshot(record.commit)
         with self.con:
             # stability first: it must see THIS run's raw symbol sets
             # (_union_records mutates the record in place)
-            self._update_stability(record)
-            self._store_raw_runs(record)
+            self._update_stability(record, only=fresh)
+            self._store_raw_runs(record, only=fresh)
         if existing is not None:
             record = _union_records(existing, record)
         with self.con:
@@ -128,12 +135,16 @@ class SQLiteTraceStore(TraceStore):
                 [
                     (record.commit, t.test_id, t.outcome, t.duration_ms, time.time())
                     for t in record.tests.values()
+                    if t.test_id in fresh
                 ],
             )
 
-    def _store_raw_runs(self, record: TraceRecord) -> None:
-        """保存每次运行的原始轨迹（评审 #2）。run_id 从既有记录数推断。"""
+    def _store_raw_runs(self, record: TraceRecord, only: set[str] | None = None) -> None:
+        """保存每次运行的原始轨迹（评审 #2）。run_id 从既有记录数推断。
+        only：仅这些测试是真实执行；继承的快照不计入（评审 #6）。"""
         for t in record.tests.values():
+            if only is not None and t.test_id not in only:
+                continue
             symset = {(f, s) for f, syms in t.symbols.items() for s in syms}
             run_id = self.con.execute(
                 "SELECT COUNT(*) FROM trace_runs WHERE commit_hash = ? AND test_id = ?",
@@ -144,9 +155,11 @@ class SQLiteTraceStore(TraceStore):
                 (record.commit, t.test_id, run_id, _pack(symset)),
             )
 
-    def _update_stability(self, record: TraceRecord) -> None:
+    def _update_stability(self, record: TraceRecord, only: set[str] | None = None) -> None:
         """Track symbol-set Jaccard across runs of the same commit."""
         for t in record.tests.values():
+            if only is not None and t.test_id not in only:
+                continue
             symset = {(f, s) for f, syms in t.symbols.items() for s in syms}
             row = (
                 self.con.execute(
@@ -355,6 +368,7 @@ class SQLiteTraceStore(TraceStore):
         failure_count: int,
         missed: list[str],
         flaky_missed: list[str] | None = None,
+        recorded_at: float | None = None,
     ) -> None:
         with self.con:
             self.con.execute(
@@ -369,7 +383,7 @@ class SQLiteTraceStore(TraceStore):
                     failure_count,
                     json.dumps(sorted(missed)),
                     json.dumps(sorted(flaky_missed or [])),
-                    time.time(),
+                    recorded_at if recorded_at is not None else time.time(),
                 ),
             )
 

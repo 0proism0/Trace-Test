@@ -6,6 +6,7 @@ import argparse
 import json
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 from tbs.diff.git_diff import get_diff
@@ -95,6 +96,10 @@ def _cmd_record(args: argparse.Namespace) -> int:
 def _cmd_audit(args: argparse.Namespace) -> int:
     """Run the FULL suite, compare against what the selector would have picked,
     and record any false skips. This is the instrument that measures safety."""
+    # 评审 #2：截点必须是“本次审计开始之前”，否则 put_outcomes 先于
+    # put_audit 写入，当前结果就满足 recorded_at < audited_at，特征里仍然
+    # 包含被预测运行自身的结果（直接泄漏）。
+    audit_started_at = time.time()
     diff, sel = _resolve_selection(args)
     repo = Path(args.repo).resolve()
     record = run_and_record(
@@ -103,6 +108,12 @@ def _cmd_audit(args: argparse.Namespace) -> int:
     failures = {t.test_id for t in record.tests.values() if t.outcome in ("failed", "error")}
 
     store = _store(args.repo)
+    # 先写入当前结果，再做 Fisher 的 head_counts 查询（评审 #3：此前在写入
+    # 前查询，新 HEAD 上 hf 恒为 0，检验被跳过）。
+    store.put_outcomes(
+        record.commit,
+        {t.test_id: (t.outcome, t.duration_ms) for t in record.tests.values()},
+    )
     # DeFlaker rule: a failure of a QUARANTINED-FLAKY test that was not
     # trace-relevant to this change is label noise, not a missed regression —
     # no selector could 'catch' a random failure. Tracked separately.
@@ -137,11 +148,15 @@ def _cmd_audit(args: argparse.Namespace) -> int:
             )
     pre_existing = [m for m in raw_missed if m not in flaky_set and m in baseline_failures]
 
-    store.put_outcomes(
-        record.commit, {t.test_id: (t.outcome, t.duration_ms) for t in record.tests.values()}
-    )
     store.put_audit(
-        record.commit, args.range, sel.full_run, len(sel.tests), len(failures), missed, flaky_missed
+        record.commit,
+        args.range,
+        sel.full_run,
+        len(sel.tests),
+        len(failures),
+        missed,
+        flaky_missed,
+        recorded_at=audit_started_at,
     )
     n_audits, n_with_miss, total_missed = store.audit_summary()
     store.close()
@@ -200,7 +215,10 @@ def _cmd_stats(args: argparse.Namespace) -> int:
             multi = [(t, r, j) for t, r, j in vol if r > 1]
             if multi:
                 unstable = [(t, r, j) for t, r, j in multi if j < 0.9]
-                max_runs = max(r for _, r, _ in multi)
+                # 评审 #7：不能用所有测试中的最大运行次数——运行次数少的
+                # 测试需要各自（更保守）的上界；这里按各自 runs 计算并取
+                # 最保守（最小 runs）作为总体口径。
+                min_runs = min(r for _, r, _ in multi)
                 out.append(
                     f"trace stability at {snap.commit[:8]}: "
                     f"{len(multi)} test(s) with >1 run, "
@@ -212,9 +230,9 @@ def _cmd_stats(args: argparse.Namespace) -> int:
                 # 概率约 90%；未观测概率上界随运行次数下降（约 3/n）。
                 out.append(
                     f"  note: Jaccard=1 does NOT prove complete dependencies. "
-                    f"after {max_runs} stable runs, an unseen dependency's "
-                    f"probability bound is <= "
-                    f"{unseen_probability_bound(max_runs):.2%} (95% one-sided)"
+                    f"after >= {min_runs} runs per test (per-test bounds vary), "
+                    f"an unseen dependency's probability bound is <= "
+                    f"{unseen_probability_bound(min_runs):.2%} (95% one-sided)"
                 )
             else:
                 out.append("trace stability: only single-run data (use `tbs record --repeat 5`)")

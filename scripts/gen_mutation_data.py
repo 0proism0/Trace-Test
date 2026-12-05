@@ -17,6 +17,7 @@ import random
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -117,6 +118,7 @@ def main() -> int:
         for pyc in FIXTURE.rglob("__pycache__"):
             subprocess.run(["rm", "-rf", str(pyc)], check=False)
 
+        started = time.time()   # 截点：本次运行开始之前（防特征泄漏）
         record = run_and_record(str(FIXTURE), python=sys.executable)
         store.put_outcomes(record.commit, {
             t.test_id: (t.outcome, t.duration_ms) for t in record.tests.values()
@@ -130,7 +132,8 @@ def main() -> int:
         missed = sorted(failures - set(sel.tests) - baseline - flaky) \
             if not sel.full_run else []
         store.put_audit(record.commit, f"main..{branch}", sel.full_run,
-                        len(sel.tests), len(failures), missed)
+                        len(sel.tests), len(failures), missed,
+                        recorded_at=started)
         n_fail = len(failures - baseline - flaky)
         print(f"[{made + 1}/{args.n}] {branch}: {rel}: {desc} "
               f"-> {n_fail} failing, {len(sel.tests)} selected, "
