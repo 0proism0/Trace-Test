@@ -456,6 +456,7 @@ class SQLiteTraceStore(TraceStore):
         self.con.close()
 
 
+
 def _union_records(old: TraceRecord, new: TraceRecord) -> TraceRecord:
     """Merge two recordings of the same commit by set union (safe direction)."""
     merged = new
