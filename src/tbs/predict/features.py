@@ -98,11 +98,14 @@ class FeatureExtractor:
         self.fail_counts: dict[str, tuple[int, int]] = {}
         time_filter = "WHERE recorded_at < ?" if as_of is not None else ""
         params = (as_of,) if as_of is not None else ()
-        for tid, total, fails in store.con.execute(
-            f"SELECT test_id, COUNT(*), SUM(outcome IN ('failed','error')) "
+
+        for tid, total, fails in store.query(
+            "SELECT test_id, COUNT(*), "
+            "SUM(CASE WHEN outcome IN ('failed','error') THEN 1 ELSE 0 END) "
             f"FROM outcomes {time_filter} GROUP BY test_id",
             params,
         ):
+
             self.fail_counts[tid] = (total, fails or 0)
         self.flaky = {t for t, _, _ in store.flaky_tests(as_of=as_of)}
         self.jaccard = (
@@ -160,15 +163,21 @@ def build_dataset(
     y: list[int] = []
     meta: list[tuple[str, str]] = []
 
-    audits = store.con.execute(
+
+    audits = store.query(
         "SELECT commit_hash, range_desc, recorded_at, prediction_time "
         "FROM audit_log WHERE prediction_time IS NOT NULL "
         "ORDER BY prediction_time"
-    ).fetchall()
+    )
+
     for commit, range_desc, audited_at, prediction_time in audits:
         base = range_desc.split("..")[0]
         head = commit
         try:
+            base = subprocess.check_output(
+                ["git", "-C", repo, "rev-parse", "--verify", base],
+                text=True,
+            ).strip()
             diff = get_diff(repo, base, head)
         except subprocess.CalledProcessError:
             continue  # range references a since-deleted branch
@@ -178,8 +187,9 @@ def build_dataset(
         if extractor.snapshot is None:
             continue
 
+
         outcomes: dict[str, str] = {}
-        for tid, outcome in store.con.execute(
+        for tid, outcome in store.query(
             "SELECT test_id, outcome FROM outcomes "
             "WHERE commit_hash = ? "
             "AND recorded_at >= ? AND recorded_at <= ? "
@@ -188,6 +198,7 @@ def build_dataset(
         ):
             outcomes[tid] = outcome
 
+
         if not outcomes:
             continue
         flaky = extractor.flaky
@@ -195,7 +206,6 @@ def build_dataset(
         # 否则基线失败被错误置空。
         baseline = store.failing_tests_at(
             base,
-            repo=repo,
             as_of=prediction_time,
         )
         for tid in extractor.all_test_ids():
