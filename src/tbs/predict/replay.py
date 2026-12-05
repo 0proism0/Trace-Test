@@ -116,10 +116,14 @@ def replay(
                 diff.base, as_of=prediction_time
             )
 
+
             sel = select(
                 diff, store, repo=repo,
-                canary_rate=canary_rate, seed=seed
+                canary_rate=canary_rate,
+                seed=seed,
+                as_of=prediction_time,
             )
+
 
             failures = {
                 t
