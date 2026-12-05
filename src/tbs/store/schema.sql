@@ -66,5 +66,6 @@ CREATE TABLE IF NOT EXISTS audit_log (
     selected_count  INTEGER NOT NULL,
     failure_count   INTEGER NOT NULL,
     missed_json     TEXT NOT NULL,      -- JSON list of false skips (should be [])
-    recorded_at     REAL NOT NULL
+    recorded_at     REAL NOT NULL,
+    prediction_time REAL
 );
