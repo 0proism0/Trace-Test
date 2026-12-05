@@ -10,12 +10,22 @@ def clopper_pearson_upper(misses: int, trials: int, alpha: float = 0.05) -> floa
     generalization): you need ~3,000 clean audits to claim <= 0.1%.
     Pure-python bisection on the binomial tail — no scipy needed.
     """
+    if trials < 0 or misses < 0 or misses > trials:
+        raise ValueError("Invalid number of trials or misses")
+
+    if not 0 < alpha < 1:
+        raise ValueError("Invalid alpha")
+
     if trials == 0:
         return None
+
+    if misses == trials:
+        return 1.0
+
     if misses == 0:
         return 1.0 - alpha ** (1.0 / trials)
-
-    def binom_cdf_le(k: int, n: int, p: float) -> float:
+    
+def binom_cdf_le(k: int, n: int, p: float) -> float:
         """P[X <= k] for X ~ Binomial(n, p), computed in log space."""
         import math
 
