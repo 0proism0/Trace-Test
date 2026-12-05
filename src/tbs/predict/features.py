@@ -92,11 +92,7 @@ class FeatureExtractor:
         self.snapshot = store.nearest_snapshot(repo, diff.base)
 
         # Reject snapshots recorded after the prediction cutoff.
-        if (
-            as_of is not None
-            and self.snapshot is not None
-            and self.snapshot.recorded_at >= as_of
-        ):
+        if as_of is not None and self.snapshot is not None and self.snapshot.recorded_at >= as_of:
             self.snapshot = None
         # per-test history aggregates — 严格时间截断
         self.fail_counts: dict[str, tuple[int, int]] = {}
@@ -164,7 +160,6 @@ def build_dataset(
     y: list[int] = []
     meta: list[tuple[str, str]] = []
 
-
     audits = store.con.execute(
         "SELECT commit_hash, range_desc, recorded_at, prediction_time "
         "FROM audit_log WHERE prediction_time IS NOT NULL "
@@ -196,8 +191,11 @@ def build_dataset(
         if not outcomes:
             continue
         flaky = extractor.flaky
+        # 评审 #5：传 repo，让符号引用（如 'main'）经 rev-list 解析为哈希；
+        # 否则基线失败被错误置空。
         baseline = store.failing_tests_at(
             base,
+            repo=repo,
             as_of=prediction_time,
         )
         for tid in extractor.all_test_ids():

@@ -147,7 +147,6 @@ class _Ctx:
         return out
 
 
-
 def select(
     diff: DiffResult,
     store: SQLiteTraceStore,
@@ -160,11 +159,7 @@ def select(
     # R4: snapshot resolution
     snapshot = store.nearest_snapshot(repo, diff.base)
 
-    if (
-        as_of is not None
-        and snapshot is not None
-        and snapshot.recorded_at >= as_of
-    ):
+    if as_of is not None and snapshot is not None and snapshot.recorded_at >= as_of:
         snapshot = None
 
     if snapshot is None:
@@ -238,9 +233,7 @@ def select(
         if rotate_canaries:
             import time
 
-            reference_time = (
-                as_of if as_of is not None else time.time()
-            )
+            reference_time = as_of if as_of is not None else time.time()
             payload += f"|day:{int(reference_time // 86400)}"
         seed = int.from_bytes(hashlib.sha256(payload.encode()).digest()[:4], "big")
     unselected = sorted(ctx.all_tests - set(selected))

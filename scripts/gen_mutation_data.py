@@ -139,7 +139,7 @@ def main() -> int:
         )
 
         baseline = store.failing_tests_at(
-            base_commit, as_of=prediction_time
+            base_commit, repo=str(FIXTURE), as_of=prediction_time
         )
 
         flaky = {

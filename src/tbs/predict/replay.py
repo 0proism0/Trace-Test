@@ -37,17 +37,13 @@ class ReplayReport:
     errors: list[str] = field(default_factory=list)
 
 
-
 def _latest_outcomes(
     store: SQLiteTraceStore,
     commit: str,
     prediction_time: float | None = None,
     audited_at: float | None = None,
 ) -> dict[str, str]:
-    query = (
-        "SELECT test_id, outcome FROM outcomes "
-        "WHERE commit_hash = ?"
-    )
+    query = "SELECT test_id, outcome FROM outcomes WHERE commit_hash = ?"
     params: list = [commit]
 
     if prediction_time is not None:
@@ -67,8 +63,6 @@ def _latest_outcomes(
         latest[tid] = outcome
 
     return latest
-
-
 
 
 def replay(
@@ -92,55 +86,37 @@ def replay(
             snapshot = store.nearest_snapshot(repo, diff.base)
 
             if snapshot is None or snapshot.recorded_at >= prediction_time:
-                report.errors.append(
-                    f"{range_desc}: no valid historical snapshot"
-                )
+                report.errors.append(f"{range_desc}: no valid historical snapshot")
                 continue
 
-            flaky_set = {
-                t for t, _, _ in
-                store.flaky_tests(as_of=prediction_time)
-            }
+            flaky_set = {t for t, _, _ in store.flaky_tests(as_of=prediction_time)}
 
-            outcomes = _latest_outcomes(
-                store, commit, prediction_time, audited_at
-            )
+            outcomes = _latest_outcomes(store, commit, prediction_time, audited_at)
 
             if not outcomes:
-                report.errors.append(
-                    f"{range_desc}: no audit outcomes"
-                )
+                report.errors.append(f"{range_desc}: no audit outcomes")
                 continue
 
-            baseline_failures = store.failing_tests_at(
-                diff.base, as_of=prediction_time
-            )
-
+            baseline_failures = store.failing_tests_at(diff.base, repo=repo, as_of=prediction_time)
 
             sel = select(
-                diff, store, repo=repo,
+                diff,
+                store,
+                repo=repo,
                 canary_rate=canary_rate,
                 seed=seed,
                 as_of=prediction_time,
             )
 
-
             failures = {
                 t
                 for t, o in outcomes.items()
-                if o in ("failed", "error")
-                and t not in flaky_set
-                and t not in baseline_failures
+                if o in ("failed", "error") and t not in flaky_set and t not in baseline_failures
             }
 
-            missed = (
-                sorted(failures - set(sel.tests))
-                if not sel.full_run else []
-            )
+            missed = sorted(failures - set(sel.tests)) if not sel.full_run else []
 
-            selected_count = (
-                len(outcomes) if sel.full_run else len(sel.tests)
-            )
+            selected_count = len(outcomes) if sel.full_run else len(sel.tests)
 
             report.rows.append(
                 ReplayRow(

@@ -84,6 +84,8 @@ class SQLiteTraceStore(TraceStore):
                 self.con.execute(
                     "ALTER TABLE audit_log ADD COLUMN flaky_missed_json TEXT NOT NULL DEFAULT '[]'"
                 )
+            if "prediction_time" not in acols:
+                self.con.execute("ALTER TABLE audit_log ADD COLUMN prediction_time REAL")
 
     def put_snapshot(self, record: TraceRecord, executed: set[str] | None = None) -> None:
         """Store a snapshot. If one already exists for this commit, MERGE by
@@ -340,7 +342,10 @@ class SQLiteTraceStore(TraceStore):
         return sorted(out, key=lambda x: x[2])
 
     def failing_tests_at(
-        self, commit: str, repo: str | None = None, max_walk: int = 50,
+        self,
+        commit: str,
+        repo: str | None = None,
+        max_walk: int = 50,
         as_of: float | None = None,
     ) -> set[str]:
         """Tests whose latest recorded outcome at `commit` (or its nearest
@@ -378,12 +383,15 @@ class SQLiteTraceStore(TraceStore):
         missed: list[str],
         flaky_missed: list[str] | None = None,
         recorded_at: float | None = None,
+        prediction_time: float | None = None,
     ) -> None:
+        """prediction_time（评审 #1）：特征截点（审计运行开始时刻）。
+        只有带 prediction_time 的审计才进入训练集。"""
         with self.con:
             self.con.execute(
                 "INSERT INTO audit_log (commit_hash, range_desc, full_run, "
                 "selected_count, failure_count, missed_json, flaky_missed_json, "
-                "recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                "recorded_at, prediction_time) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     commit,
                     range_desc,
@@ -393,6 +401,7 @@ class SQLiteTraceStore(TraceStore):
                     json.dumps(sorted(missed)),
                     json.dumps(sorted(flaky_missed or [])),
                     recorded_at if recorded_at is not None else time.time(),
+                    prediction_time,
                 ),
             )
 
@@ -463,7 +472,6 @@ class SQLiteTraceStore(TraceStore):
 
     def close(self) -> None:
         self.con.close()
-
 
 
 def _union_records(old: TraceRecord, new: TraceRecord) -> TraceRecord:

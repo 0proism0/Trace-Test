@@ -126,10 +126,12 @@ def train(store: SQLiteTraceStore, repo: str, model_path: Path) -> str:
     base = LogisticModel(len(FEATURE_NAMES), FEATURE_NAMES)
     base.fit([X[i] for i in ti], [y[i] for i in ti])
     raw_cal = [base.predict_proba(X[i]) for i in ci]
-    base.calibration = platt_fit(raw_cal, [y[i] for i in ci])
-    # 独立评估集：既未参与训练，也未参与校准拟合
+    # 评审 #4：raw_eval 必须在启用校准之前计算，否则 raw 和 calibrated
+    # 是同一个校准后预测，对比失去意义（raw == calibrated）。
     raw_eval = [base.predict_proba(X[i]) for i in ei]
     y_eval = [y[i] for i in ei]
+    base.calibration = platt_fit(raw_cal, [y[i] for i in ci])
+    # 独立评估集：既未参与训练，也未参与校准拟合
     cal_eval = [base.predict_proba(X[i]) for i in ei]
     if ei:
         lines.append(

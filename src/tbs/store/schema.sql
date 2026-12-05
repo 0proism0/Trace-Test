@@ -66,6 +66,7 @@ CREATE TABLE IF NOT EXISTS audit_log (
     selected_count  INTEGER NOT NULL,
     failure_count   INTEGER NOT NULL,
     missed_json     TEXT NOT NULL,      -- JSON list of false skips (should be [])
+    flaky_missed_json TEXT NOT NULL DEFAULT '[]',
     recorded_at     REAL NOT NULL,
-    prediction_time REAL
+    prediction_time REAL                -- 特征截点：仅带此字段的审计进入训练集
 );

@@ -117,10 +117,12 @@ def _cmd_audit(args: argparse.Namespace) -> int:
     # DeFlaker rule: a failure of a QUARANTINED-FLAKY test that was not
     # trace-relevant to this change is label noise, not a missed regression —
     # no selector could 'catch' a random failure. Tracked separately.
-    flaky_set = {tid for tid, _, _ in store.flaky_tests()}
+    # 评审 #3：flaky/pre-existing 判定必须使用审计开始之前的历史，
+    # 否则当前失败可以把自己标记为 flaky 或既有失败，从而被错误排除。
+    flaky_set = {tid for tid, _, _ in store.flaky_tests(as_of=audit_started_at)}
     # Pre-existing failures: tests already failing at the BASE commit are not
     # regressions introduced by this change (real projects always have some).
-    baseline_failures = store.failing_tests_at(diff.base, repo=str(repo))
+    baseline_failures = store.failing_tests_at(diff.base, repo=str(repo), as_of=audit_started_at)
     raw_missed = sorted(failures - set(sel.tests)) if not sel.full_run else []
     missed = [m for m in raw_missed if m not in flaky_set and m not in baseline_failures]
     flaky_missed = [m for m in raw_missed if m in flaky_set]
@@ -133,14 +135,9 @@ def _cmd_audit(args: argparse.Namespace) -> int:
     for m in list(flaky_missed):
         bf, bp = base_counts.get(m, (0, 0))
 
+        # 评审 #2：当前结果已在上方写入数据库，head_counts 已包含它；
+        # 不得再手动加一次（双重计数足以翻转显著性结论）。
         hf, hp = head_counts.get(m, (0, 0))
-
-        # Include the current observation before Fisher's test.
-        current = record.tests[m].outcome
-        if current in ("failed", "error"):
-            hf += 1
-        elif current == "passed":
-            hp += 1
 
         if hf == 0:
             continue
@@ -166,7 +163,9 @@ def _cmd_audit(args: argparse.Namespace) -> int:
         len(failures),
         missed,
         flaky_missed,
-        recorded_at=audit_started_at,
+        # recorded_at 默认写入时刻（运行后）；prediction_time 是运行前截点。
+        # 标签窗口为 [prediction_time, recorded_at]，二者不能相同。
+        prediction_time=audit_started_at,
     )
     n_audits, n_with_miss, total_missed = store.audit_summary()
     store.close()
@@ -520,6 +519,7 @@ def main(argv: list[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
     return args.func(args)
+
 
 if __name__ == "__main__":
     sys.exit(main())
