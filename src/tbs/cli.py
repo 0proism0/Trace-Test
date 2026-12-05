@@ -121,9 +121,19 @@ def _cmd_audit(args: argparse.Namespace) -> int:
     head_counts = store.outcome_counts_at(record.commit)
     for m in list(flaky_missed):
         bf, bp = base_counts.get(m, (0, 0))
+
         hf, hp = head_counts.get(m, (0, 0))
+
+        # Include the current observation before Fisher's test.
+        current = record.tests[m].outcome
+        if current in ("failed", "error"):
+            hf += 1
+        elif current == "passed":
+            hp += 1
+
         if hf == 0:
             continue
+
         p = fisher_exact_greater(hf, hp, bf, bp)
         base_rate = bf / (bf + bp) if (bf + bp) else 0.0
         head_rate = hf / (hf + hp)
