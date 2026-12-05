@@ -10,7 +10,7 @@ def _separable_data(n: int, seed: int = 1):
     for _ in range(n):
         label = rng.randint(0, 1)
         x0 = rng.gauss(2.0 if label else -2.0, 0.5)
-        x1 = rng.gauss(0.0, 1.0)          # noise feature
+        x1 = rng.gauss(0.0, 1.0)  # noise feature
         X.append([x0, x1])
         y.append(label)
     return X, y
@@ -20,10 +20,7 @@ def test_learns_separable_data():
     X, y = _separable_data(300)
     m = LogisticModel(2)
     m.fit(X, y)
-    correct = sum(
-        1 for x, label in zip(X, y)
-        if (m.predict_proba(x) > 0.5) == bool(label)
-    )
+    correct = sum(1 for x, label in zip(X, y) if (m.predict_proba(x) > 0.5) == bool(label))
     assert correct / len(X) > 0.95
 
 
@@ -64,6 +61,6 @@ def test_imbalance_pos_weight():
         X.append([rng.gauss(1.5 if label else -0.5, 1.0)])
         y.append(label)
     m = LogisticModel(1)
-    m.fit(X, y)   # default pos_weight = neg/pos ratio
+    m.fit(X, y)  # default pos_weight = neg/pos ratio
     pos_scores = [m.predict_proba(x) for x, label in zip(X, y) if label]
     assert sum(p > 0.3 for p in pos_scores) / len(pos_scores) > 0.7

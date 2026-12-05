@@ -35,7 +35,12 @@ tbs record --pytest-args="-n 4"  # parallel recording (pytest-xdist)
 ## Development
 
 ```bash
-python -m pytest tests          # 69 tests incl. the planted-regression gate
+pip install -e ".[dev]"         # includes pytest-xdist, ruff, mypy
+python -m pytest tests          # full suite incl. the planted-regression gate
+ruff check src tests            # lint
+ruff format --check src tests   # formatting
+mypy src --ignore-missing-imports
+python -m build                 # wheel includes schema.sql (package-data)
 ```
 
 The gate (`tests/integration/test_planted_regressions.py`) replays 10 planted

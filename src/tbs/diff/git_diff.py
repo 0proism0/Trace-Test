@@ -17,11 +17,11 @@ _HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
 @dataclass(frozen=True)
 class FileChange:
-    path: str                       # repo-relative, POSIX (new path for renames)
+    path: str  # repo-relative, POSIX (new path for renames)
     kind: FileKind
-    added_lines: frozenset[int]     # line numbers in the NEW version
-    status: str                     # "M" | "A" | "D" | "R"
-    old_path: str | None = None     # set for renames
+    added_lines: frozenset[int]  # line numbers in the NEW version
+    status: str  # "M" | "A" | "D" | "R"
+    old_path: str | None = None  # set for renames
 
     @property
     def is_delete_or_rename(self) -> bool:
@@ -60,9 +60,13 @@ def normalize_path(path: str) -> str:
     return p
 
 
-def get_diff(repo: str, base: str, head: str | None,
-             source_roots: tuple[str, ...] = (),
-             test_roots: tuple[str, ...] = ()) -> DiffResult:
+def get_diff(
+    repo: str,
+    base: str,
+    head: str | None,
+    source_roots: tuple[str, ...] = (),
+    test_roots: tuple[str, ...] = (),
+) -> DiffResult:
     """Compute classified changed regions between base and head.
 
     head may be "WORKTREE" (or None): diff the base commit against the
@@ -72,7 +76,8 @@ def get_diff(repo: str, base: str, head: str | None,
     """
     worktree = head in (None, "", "WORKTREE")
     range_spec = base if worktree else f"{base}..{head}"
-    result = DiffResult(base=base, head="WORKTREE" if worktree else head)
+    head_str = "WORKTREE" if worktree else (head or "HEAD")
+    result = DiffResult(base=base, head=head_str)
 
     # name-status: handles A/D/R/M (R lines look like: R100\told\tnew)
     name_status = _git(repo, "diff", "--name-status", "-M", range_spec)
@@ -97,8 +102,8 @@ def get_diff(repo: str, base: str, head: str | None,
     for line in diff_text.splitlines():
         if line.startswith("+++ "):
             target = line[4:].strip()
-            current_path = None if target == "/dev/null" else normalize_path(
-                target[2:] if target.startswith("b/") else target
+            current_path = (
+                None if target == "/dev/null" else normalize_path(target.removeprefix("b/"))
             )
             if current_path is not None:
                 lines_by_path.setdefault(current_path, set())
@@ -115,11 +120,13 @@ def get_diff(repo: str, base: str, head: str | None,
                     lines_by_path[current_path].update(range(new_start, new_start + new_count))
 
     for path, (status, old_path) in sorted(status_by_path.items()):
-        result.changes.append(FileChange(
-            path=path,
-            kind=classify(path, source_roots, test_roots),
-            added_lines=frozenset(lines_by_path.get(path, set())),
-            status=status,
-            old_path=old_path,
-        ))
+        result.changes.append(
+            FileChange(
+                path=path,
+                kind=classify(path, source_roots, test_roots),
+                added_lines=frozenset(lines_by_path.get(path, set())),
+                status=status,
+                old_path=old_path,
+            )
+        )
     return result

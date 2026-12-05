@@ -18,11 +18,15 @@ def clopper_pearson_upper(misses: int, trials: int, alpha: float = 0.05) -> floa
     def binom_cdf_le(k: int, n: int, p: float) -> float:
         """P[X <= k] for X ~ Binomial(n, p), computed in log space."""
         import math
+
         total = 0.0
         for i in range(k + 1):
             total += math.exp(
-                math.lgamma(n + 1) - math.lgamma(i + 1) - math.lgamma(n - i + 1)
-                + i * math.log(p) + (n - i) * math.log(1 - p)
+                math.lgamma(n + 1)
+                - math.lgamma(i + 1)
+                - math.lgamma(n - i + 1)
+                + i * math.log(p)
+                + (n - i) * math.log(1 - p)
             )
         return total
 

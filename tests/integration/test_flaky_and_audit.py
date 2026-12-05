@@ -60,13 +60,11 @@ def test_audit_records_zero_true_misses(store, branch):
         diff = get_diff(str(FIXTURE), "main", branch)
         sel = select(diff, store, repo=str(FIXTURE), canary_rate=0.05, seed=42)
         rec = run_and_record(str(FIXTURE), python=sys.executable)
-        failures = {t.test_id for t in rec.tests.values()
-                    if t.outcome in ("failed", "error")}
+        failures = {t.test_id for t in rec.tests.values() if t.outcome in ("failed", "error")}
         # quarantine = detected-flaky ∪ known-planted-flaky (a real deployment
         # accumulates this list over time; we seeded it by construction)
         flaky_set = {t for t, _, _ in store.flaky_tests()} | PLANTED_FLAKY
         true_misses = (failures - set(sel.tests)) - flaky_set
         assert not true_misses, f"audit({branch}) true misses: {sorted(true_misses)}"
     finally:
-        subprocess.run(["git", "-C", str(FIXTURE), "checkout", "-q", "main"],
-                       check=True)
+        subprocess.run(["git", "-C", str(FIXTURE), "checkout", "-q", "main"], check=True)

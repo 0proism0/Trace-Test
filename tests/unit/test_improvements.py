@@ -1,7 +1,6 @@
 """Tests for the fix batch: worktree support, index cache, deterministic
 canaries, xdist recording."""
 
-import subprocess
 import sys
 from pathlib import Path
 
@@ -9,7 +8,7 @@ import pytest
 
 from tbs.diff.git_diff import get_diff
 from tbs.diff.imports import build_static_index
-from tbs.diff.symbols import MODULE_SYMBOL, semantic_diff
+from tbs.diff.symbols import semantic_diff
 from tbs.recorder.runner import run_and_record
 from tbs.select.engine import select
 from tbs.store.db import SQLiteTraceStore
@@ -21,9 +20,11 @@ def test_worktree_diff_detects_uncommitted_change():
     target = FIXTURE / "app" / "cart.py"
     original = target.read_text()
     try:
-        target.write_text(original.replace(
-            "return round(sub * DISCOUNT_RATE, 2)",
-            "return round(sub * DISCOUNT_RATE * 2, 2)"))
+        target.write_text(
+            original.replace(
+                "return round(sub * DISCOUNT_RATE, 2)", "return round(sub * DISCOUNT_RATE * 2, 2)"
+            )
+        )
         diff = get_diff(str(FIXTURE), "main", "WORKTREE")
         assert any(c.path == "app/cart.py" for c in diff.changes)
         assert diff.head == "WORKTREE"
@@ -39,6 +40,7 @@ def test_index_cache_roundtrip(tmp_path):
     idx1 = build_static_index(str(FIXTURE), "main", store=store)
     # wipe the in-process memo: second build must come from the DB cache
     from tbs.diff import imports as imports_mod
+
     imports_mod._INDEX_CACHE.clear()
     idx2 = build_static_index(str(FIXTURE), "main", store=store)
     assert idx1.py_files == idx2.py_files
@@ -53,7 +55,7 @@ def test_canaries_deterministic_without_seed(tmp_path):
     store = SQLiteTraceStore(tmp_path / "t.db")
     store.put_snapshot(record)
     diff = get_diff(str(FIXTURE), "main", "reg-03-lockout")
-    s1 = select(diff, store, repo=str(FIXTURE))          # seed=None
+    s1 = select(diff, store, repo=str(FIXTURE))  # seed=None
     s2 = select(diff, store, repo=str(FIXTURE))
     assert s1.tests == s2.tests
     assert s1.canaries == s2.canaries
@@ -62,9 +64,8 @@ def test_canaries_deterministic_without_seed(tmp_path):
 
 @pytest.mark.slow
 def test_xdist_recording_captures_all_tests(tmp_path):
-    record = run_and_record(str(FIXTURE), python=sys.executable,
-                            pytest_args=["-n", "2"])
-    assert len(record.tests) == 47, (
-        f"xdist recording lost tests: {len(record.tests)}/47")
+    pytest.importorskip("xdist", reason="pytest-xdist not installed")
+    record = run_and_record(str(FIXTURE), python=sys.executable, pytest_args=["-n", "2"])
+    assert len(record.tests) == 47, f"xdist recording lost tests: {len(record.tests)}/47"
     t = record.tests["tests/test_cart.py::test_discount_above_threshold"]
     assert "app/cart.py" in t.coverage

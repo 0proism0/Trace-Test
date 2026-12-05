@@ -13,7 +13,9 @@ FIXTURE = Path(__file__).resolve().parent.parent / "fixtures" / "demo_project"
 def main_head() -> str:
     out = subprocess.run(
         ["git", "-C", str(FIXTURE), "rev-parse", "main"],
-        check=True, capture_output=True, text=True,
+        check=True,
+        capture_output=True,
+        text=True,
     )
     return out.stdout.strip()
 

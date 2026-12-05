@@ -14,7 +14,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["hypothesis", "ruff", "mypy"]
+dev = ["hypothesis", "ruff", "mypy", "pytest-xdist"]
 postgres = ["pg8000"]
 
 [project.scripts]
@@ -23,6 +23,10 @@ tbs = "tbs.cli:main"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+# ship non-Python data files in the wheel (schema.sql is read at runtime)
+[tool.setuptools.package-data]
+"tbs.store" = ["schema.sql"]
+
 [tool.ruff]
 line-length = 100
 src = ["src"]
@@ -30,3 +34,4 @@ src = ["src"]
 [tool.pytest.ini_options]
 testpaths = ["tests/unit", "tests/integration"]
 norecursedirs = ["tests/fixtures", "testbeds", ".venv*"]
+markers = ["slow: long-running tests"]

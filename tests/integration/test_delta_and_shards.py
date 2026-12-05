@@ -31,8 +31,7 @@ def store(tmp_path):
 
 
 def test_delta_rerecords_only_affected_tests(store):
-    subprocess.run(["git", "-C", str(FIXTURE), "checkout", "-q", "reg-03-lockout"],
-                   check=True)
+    subprocess.run(["git", "-C", str(FIXTURE), "checkout", "-q", "reg-03-lockout"], check=True)
     stats = record(str(FIXTURE), store, python=sys.executable, delta=True)
     assert stats.mode == "delta"
     assert stats.rerecorded < 47, "delta re-recorded the whole suite"
@@ -43,8 +42,7 @@ def test_delta_rerecords_only_affected_tests(store):
 
 
 def test_delta_noop_when_nothing_affected(store):
-    subprocess.run(["git", "-C", str(FIXTURE), "checkout", "-q", "reg-15-comment-only"],
-                   check=True)
+    subprocess.run(["git", "-C", str(FIXTURE), "checkout", "-q", "reg-15-comment-only"], check=True)
     stats = record(str(FIXTURE), store, python=sys.executable, delta=True)
     assert stats.mode == "delta"
     assert stats.rerecorded == 0
@@ -70,8 +68,9 @@ def test_shards_union_into_full_snapshot(store, tmp_path):
     s.close()
 
 
-@pytest.mark.skipif(not os.environ.get("TBS_PG_DSN"),
-                    reason="set TBS_PG_DSN to run the Postgres backend test")
+@pytest.mark.skipif(
+    not os.environ.get("TBS_PG_DSN"), reason="set TBS_PG_DSN to run the Postgres backend test"
+)
 def test_postgres_backend_roundtrip(tmp_path):
     from tbs.store.pg import PostgresTraceStore
 
@@ -80,5 +79,5 @@ def test_postgres_backend_roundtrip(tmp_path):
     snap = s.nearest_snapshot(str(FIXTURE), "HEAD")
     assert len(snap.tests) == 47
     assert s.all_tests(snap.commit) == set(snap.tests)
-    s.prune_snapshots(keep=0)   # cleanup after the test
+    s.prune_snapshots(keep=0)  # cleanup after the test
     s.close()

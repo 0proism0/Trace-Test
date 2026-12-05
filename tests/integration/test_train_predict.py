@@ -1,14 +1,13 @@
 """Phase 4 integration: dataset building, training gate, shadow prediction."""
 
 import subprocess
-import sys
 from pathlib import Path
 
 import pytest
 
+from tbs.diff.git_diff import get_diff
 from tbs.predict.features import FEATURE_NAMES, FeatureExtractor, build_dataset
 from tbs.predict.train import load_model, train
-from tbs.diff.git_diff import get_diff
 from tbs.store.db import SQLiteTraceStore
 
 FIXTURE = Path(__file__).resolve().parent.parent / "fixtures" / "demo_project"
@@ -16,8 +15,7 @@ FIXTURE = Path(__file__).resolve().parent.parent / "fixtures" / "demo_project"
 
 @pytest.fixture(scope="module")
 def store(tmp_path_factory):
-    subprocess.run(["git", "-C", str(FIXTURE), "checkout", "-q", "main"],
-                   check=True)
+    subprocess.run(["git", "-C", str(FIXTURE), "checkout", "-q", "main"], check=True)
     s = SQLiteTraceStore(tmp_path_factory.mktemp("tbs4") / "traces.db")
     yield s
     s.close()

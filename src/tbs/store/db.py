@@ -72,15 +72,18 @@ class SQLiteTraceStore(TraceStore):
         with self.con:
             if "union_json" not in cols:
                 self.con.execute(
-                    "ALTER TABLE test_stability ADD COLUMN union_json TEXT NOT NULL DEFAULT '[]'")
+                    "ALTER TABLE test_stability ADD COLUMN union_json TEXT NOT NULL DEFAULT '[]'"
+                )
             if "inter_json" not in cols:
                 self.con.execute(
-                    "ALTER TABLE test_stability ADD COLUMN inter_json TEXT NOT NULL DEFAULT '[]'")
+                    "ALTER TABLE test_stability ADD COLUMN inter_json TEXT NOT NULL DEFAULT '[]'"
+                )
         acols = {r[1] for r in self.con.execute("PRAGMA table_info(audit_log)")}
         with self.con:
             if "flaky_missed_json" not in acols:
                 self.con.execute(
-                    "ALTER TABLE audit_log ADD COLUMN flaky_missed_json TEXT NOT NULL DEFAULT '[]'")
+                    "ALTER TABLE audit_log ADD COLUMN flaky_missed_json TEXT NOT NULL DEFAULT '[]'"
+                )
 
     def put_snapshot(self, record: TraceRecord) -> None:
         """Store a snapshot. If one already exists for this commit, MERGE by
@@ -101,19 +104,22 @@ class SQLiteTraceStore(TraceStore):
             payload = sqlite3.Binary(zlib.compress(record.to_json().encode()))
             self.con.execute(
                 "INSERT OR REPLACE INTO snapshots VALUES (?, ?, ?, ?, ?)",
-                (record.commit, record.env_fingerprint, record.recorded_at,
-                 record.duration_ms_total, payload),
+                (
+                    record.commit,
+                    record.env_fingerprint,
+                    record.recorded_at,
+                    record.duration_ms_total,
+                    payload,
+                ),
             )
-            self.con.execute("DELETE FROM trace_files WHERE commit_hash = ?",
-                             (record.commit,))
+            self.con.execute("DELETE FROM trace_files WHERE commit_hash = ?", (record.commit,))
             by_file: dict[str, set[str]] = {}
             for t in record.tests.values():
                 for fpath in t.coverage:
                     by_file.setdefault(fpath, set()).add(t.test_id)
             self.con.executemany(
                 "INSERT INTO trace_files VALUES (?, ?, ?)",
-                [(record.commit, fpath, _pack_strs(tids))
-                 for fpath, tids in by_file.items()],
+                [(record.commit, fpath, _pack_strs(tids)) for fpath, tids in by_file.items()],
             )
             # outcomes are append-only history (one row per run) — never merged
             self.con.executemany(
@@ -128,19 +134,30 @@ class SQLiteTraceStore(TraceStore):
         """Track symbol-set Jaccard across runs of the same commit."""
         for t in record.tests.values():
             symset = {(f, s) for f, syms in t.symbols.items() for s in syms}
-            row = self.con.execute(
-                "SELECT runs, union_count, intersection_count, union_json, inter_json "
-                "FROM test_stability WHERE commit_hash = ? AND test_id = ?",
-                (record.commit, t.test_id),
-            ).fetchone() if self._has_stability_sets() else None
+            row = (
+                self.con.execute(
+                    "SELECT runs, union_count, intersection_count, union_json, inter_json "
+                    "FROM test_stability WHERE commit_hash = ? AND test_id = ?",
+                    (record.commit, t.test_id),
+                ).fetchone()
+                if self._has_stability_sets()
+                else None
+            )
             # symbol sets are stored zlib-compressed (large on big suites)
             if row is None:
                 self.con.execute(
                     "INSERT OR REPLACE INTO test_stability "
                     "(commit_hash, test_id, runs, union_count, intersection_count, "
                     " union_json, inter_json) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    (record.commit, t.test_id, 1, len(symset), len(symset),
-                     _pack(symset), _pack(symset)),
+                    (
+                        record.commit,
+                        t.test_id,
+                        1,
+                        len(symset),
+                        len(symset),
+                        _pack(symset),
+                        _pack(symset),
+                    ),
                 )
             else:
                 runs, _, _, uj, ij = row
@@ -150,9 +167,15 @@ class SQLiteTraceStore(TraceStore):
                     "UPDATE test_stability SET runs = ?, union_count = ?, "
                     "intersection_count = ?, union_json = ?, inter_json = ? "
                     "WHERE commit_hash = ? AND test_id = ?",
-                    (runs + 1, len(union), len(inter),
-                     _pack(union), _pack(inter),
-                     record.commit, t.test_id),
+                    (
+                        runs + 1,
+                        len(union),
+                        len(inter),
+                        _pack(union),
+                        _pack(inter),
+                        record.commit,
+                        t.test_id,
+                    ),
                 )
 
     def get_snapshot(self, commit: str) -> TraceRecord | None:
@@ -162,9 +185,9 @@ class SQLiteTraceStore(TraceStore):
         if not row:
             return None
         raw = row[0]
-        if isinstance(raw, bytes):           # compressed (new format)
+        if isinstance(raw, bytes):  # compressed (new format)
             return TraceRecord.from_json(zlib.decompress(raw).decode())
-        return TraceRecord.from_json(raw)    # legacy plain-text JSON
+        return TraceRecord.from_json(raw)  # legacy plain-text JSON
 
     def nearest_snapshot(self, repo: str, commit: str, max_walk: int = 50) -> TraceRecord | None:
         """Walk first-parent history from `commit` until a snapshot exists.
@@ -176,15 +199,25 @@ class SQLiteTraceStore(TraceStore):
         """
         try:
             out = subprocess.run(
-                ["git", "-C", repo, "rev-list", "--first-parent", f"--max-count={max_walk}", commit],
-                check=True, capture_output=True, text=True,
+                [
+                    "git",
+                    "-C",
+                    repo,
+                    "rev-list",
+                    "--first-parent",
+                    f"--max-count={max_walk}",
+                    commit,
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
             )
         except subprocess.CalledProcessError:
             return None
         have = {r[0] for r in self.con.execute("SELECT commit_hash FROM snapshots")}
         for ancestor in out.stdout.split():
             if ancestor in have:
-                return self.get_snapshot(ancestor)   # parse exactly one record
+                return self.get_snapshot(ancestor)  # parse exactly one record
         return None
 
     def put_outcomes(self, commit: str, outcomes: dict[str, tuple[str, int]]) -> None:
@@ -259,16 +292,15 @@ class SQLiteTraceStore(TraceStore):
         """(test_id, runs, jaccard) sorted by ascending stability."""
         rows = self.con.execute(
             "SELECT test_id, runs, union_count, intersection_count "
-            "FROM test_stability WHERE commit_hash = ?", (commit,),
+            "FROM test_stability WHERE commit_hash = ?",
+            (commit,),
         ).fetchall()
-        out = [
-            (tid, runs, (inter / union) if union else 1.0)
-            for tid, runs, union, inter in rows
-        ]
+        out = [(tid, runs, (inter / union) if union else 1.0) for tid, runs, union, inter in rows]
         return sorted(out, key=lambda x: x[2])
 
-    def failing_tests_at(self, commit: str, repo: str | None = None,
-                         max_walk: int = 50) -> set[str]:
+    def failing_tests_at(
+        self, commit: str, repo: str | None = None, max_walk: int = 50
+    ) -> set[str]:
         """Tests whose latest recorded outcome at `commit` (or its nearest
         snapshotted ancestor) was failed/error — the pre-existing failures."""
         target = commit
@@ -278,25 +310,39 @@ class SQLiteTraceStore(TraceStore):
                 return set()
             target = snap.commit
         rows = self.con.execute(
-            "SELECT test_id, outcome FROM outcomes WHERE commit_hash = ? "
-            "ORDER BY recorded_at", (target,),
+            "SELECT test_id, outcome FROM outcomes WHERE commit_hash = ? ORDER BY recorded_at",
+            (target,),
         ).fetchall()
         latest: dict[str, str] = {}
         for tid, outcome in rows:
             latest[tid] = outcome
         return {tid for tid, o in latest.items() if o in ("failed", "error")}
 
-    def put_audit(self, commit: str, range_desc: str, full_run: bool,
-                  selected_count: int, failure_count: int, missed: list[str],
-                  flaky_missed: list[str] | None = None) -> None:
+    def put_audit(
+        self,
+        commit: str,
+        range_desc: str,
+        full_run: bool,
+        selected_count: int,
+        failure_count: int,
+        missed: list[str],
+        flaky_missed: list[str] | None = None,
+    ) -> None:
         with self.con:
             self.con.execute(
                 "INSERT INTO audit_log (commit_hash, range_desc, full_run, "
                 "selected_count, failure_count, missed_json, flaky_missed_json, "
                 "recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                (commit, range_desc, int(full_run), selected_count,
-                 failure_count, json.dumps(sorted(missed)),
-                 json.dumps(sorted(flaky_missed or [])), time.time()),
+                (
+                    commit,
+                    range_desc,
+                    int(full_run),
+                    selected_count,
+                    failure_count,
+                    json.dumps(sorted(missed)),
+                    json.dumps(sorted(flaky_missed or [])),
+                    time.time(),
+                ),
             )
 
     def audit_summary(self) -> tuple[int, int]:

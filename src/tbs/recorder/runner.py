@@ -19,12 +19,14 @@ SCHEMA_VERSION = 2
 
 @dataclass
 class TestTrace:
-    test_id: str                    # pytest nodeid (repo-relative)
-    outcome: str                    # passed | failed | error | skipped
+    __test__ = False  # not a pytest test class (name prefix only)
+
+    test_id: str  # pytest nodeid (repo-relative)
+    outcome: str  # passed | failed | error | skipped
     duration_ms: int
     coverage: dict[str, list[int]] = field(default_factory=dict)  # file -> sorted lines
-    symbols: dict[str, list[str]] = field(default_factory=dict)   # file -> symbol qualnames (v2)
-    file_deps: list[str] = field(default_factory=list)            # data/config files read (v2)
+    symbols: dict[str, list[str]] = field(default_factory=dict)  # file -> symbol qualnames (v2)
+    file_deps: list[str] = field(default_factory=list)  # data/config files read (v2)
 
 
 @dataclass
@@ -37,26 +39,29 @@ class TraceRecord:
     tests: dict[str, TestTrace]
 
     def to_json(self) -> str:
-        return json.dumps({
-            "schema_version": self.schema_version,
-            "commit": self.commit,
-            "recorded_at": self.recorded_at,
-            "env_fingerprint": self.env_fingerprint,
-            "duration_ms_total": self.duration_ms_total,
-            "tests": {
-                t.test_id: {
-                    "outcome": t.outcome,
-                    "duration_ms": t.duration_ms,
-                    "coverage": t.coverage,
-                    "symbols": t.symbols,
-                    "file_deps": t.file_deps,
-                }
-                for t in self.tests.values()
+        return json.dumps(
+            {
+                "schema_version": self.schema_version,
+                "commit": self.commit,
+                "recorded_at": self.recorded_at,
+                "env_fingerprint": self.env_fingerprint,
+                "duration_ms_total": self.duration_ms_total,
+                "tests": {
+                    t.test_id: {
+                        "outcome": t.outcome,
+                        "duration_ms": t.duration_ms,
+                        "coverage": t.coverage,
+                        "symbols": t.symbols,
+                        "file_deps": t.file_deps,
+                    }
+                    for t in self.tests.values()
+                },
             },
-        }, indent=1)
+            indent=1,
+        )
 
     @staticmethod
-    def from_json(text: str) -> "TraceRecord":
+    def from_json(text: str) -> TraceRecord:
         d = json.loads(text)
         tests = {
             tid: TestTrace(
@@ -64,8 +69,8 @@ class TraceRecord:
                 outcome=t["outcome"],
                 duration_ms=t["duration_ms"],
                 coverage=t["coverage"],
-                symbols=t.get("symbols", {}),          # v1 records: absent
-                file_deps=t.get("file_deps", []),      # v1 records: absent
+                symbols=t.get("symbols", {}),  # v1 records: absent
+                file_deps=t.get("file_deps", []),  # v1 records: absent
             )
             for tid, t in d["tests"].items()
         }
@@ -93,7 +98,9 @@ def env_fingerprint(repo: str) -> str:
 def head_commit(repo: str) -> str:
     out = subprocess.run(
         ["git", "-C", repo, "rev-parse", "HEAD"],
-        check=True, capture_output=True, text=True,
+        check=True,
+        capture_output=True,
+        text=True,
     )
     return out.stdout.strip()
 
@@ -126,9 +133,7 @@ def _attach_symbols(tests: dict[str, TestTrace], repo: str) -> None:
                 continue
             if fpath not in line_maps:
                 src_path = Path(repo) / fpath
-                line_maps[fpath] = (
-                    line_to_symbol(src_path.read_text()) if src_path.exists() else {}
-                )
+                line_maps[fpath] = line_to_symbol(src_path.read_text()) if src_path.exists() else {}
             lmap = line_maps[fpath]
             trace.symbols[fpath] = sorted({lmap.get(line, "<module>") for line in lines})
 
@@ -137,16 +142,31 @@ def collect_test_ids(repo: str, python: str | None = None) -> list[str]:
     """Enumerate the suite's test nodeids without running them."""
     repo = str(Path(repo).resolve())
     out = subprocess.run(
-        [python or sys.executable, "-m", "pytest", "--collect-only", "-q",
-         "-p", "no:cacheprovider", f"--rootdir={repo}"],
-        cwd=repo, capture_output=True, text=True,
+        [
+            python or sys.executable,
+            "-m",
+            "pytest",
+            "--collect-only",
+            "-q",
+            "-p",
+            "no:cacheprovider",
+            f"--rootdir={repo}",
+        ],
+        cwd=repo,
+        check=False,
+        capture_output=True,
+        text=True,
     )
-    return [line.strip() for line in out.stdout.splitlines()
-            if "::" in line and not line.startswith((" ", "<", "="))]
+    return [
+        line.strip()
+        for line in out.stdout.splitlines()
+        if "::" in line and not line.startswith((" ", "<", "="))
+    ]
 
 
-def run_and_record(repo: str, pytest_args: list[str] | None = None,
-                   python: str | None = None) -> TraceRecord:
+def run_and_record(
+    repo: str, pytest_args: list[str] | None = None, python: str | None = None
+) -> TraceRecord:
     """Run the full suite in `repo` under per-test coverage; return a TraceRecord."""
     repo = str(Path(repo).resolve())
     report_file = Path(repo) / ".tbs" / "recording.report.json"
@@ -159,15 +179,20 @@ def run_and_record(repo: str, pytest_args: list[str] | None = None,
     env["TBS_REPORT_FILE"] = str(report_file)
 
     cmd = [
-        python or sys.executable, "-m", "pytest",
-        "-p", "tbs.recorder.pytest_plugin",
-        "-p", "no:cacheprovider",
-        f"--rootdir={repo}",   # keep nodeids relative to the target repo
-        "--tb=no", "-q",
+        python or sys.executable,
+        "-m",
+        "pytest",
+        "-p",
+        "tbs.recorder.pytest_plugin",
+        "-p",
+        "no:cacheprovider",
+        f"--rootdir={repo}",  # keep nodeids relative to the target repo
+        "--tb=no",
+        "-q",
         *(pytest_args or []),
     ]
     start = time.monotonic()
-    subprocess.run(cmd, cwd=repo, env=env, capture_output=True, text=True)
+    subprocess.run(cmd, cwd=repo, env=env, check=False, capture_output=True, text=True)
     duration_ms = int((time.monotonic() - start) * 1000)
 
     tests = _load_report(report_file)

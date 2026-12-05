@@ -22,7 +22,9 @@ from tbs.diff.symbols import MODULE_SYMBOL, line_to_symbol
 def git_show(repo: str, commit: str, path: str) -> str | None:
     proc = subprocess.run(
         ["git", "-C", repo, "show", f"{commit}:{path}"],
-        capture_output=True, text=True,
+        check=False,
+        capture_output=True,
+        text=True,
     )
     return proc.stdout if proc.returncode == 0 else None
 
@@ -38,6 +40,7 @@ def git_show_many(repo: str, commit: str, paths: list[str]) -> dict[str, str | N
     proc = subprocess.run(
         ["git", "-C", repo, "cat-file", "--batch"],
         input="".join(f"{commit}:{p}\n" for p in paths).encode(),
+        check=False,
         capture_output=True,
     )
     out = proc.stdout
@@ -59,7 +62,7 @@ def git_show_many(repo: str, commit: str, paths: list[str]) -> dict[str, str | N
         except (ValueError, IndexError):
             result[path] = None
             continue
-        result[path] = out[pos:pos + size].decode("utf-8", errors="replace")
+        result[path] = out[pos : pos + size].decode("utf-8", errors="replace")
         pos += size + 1  # skip blob + trailing newline
     return result
 
@@ -75,7 +78,9 @@ def source_at(repo: str, ref: str | None, path: str) -> str | None:
 def list_py_files(repo: str, commit: str) -> list[str]:
     proc = subprocess.run(
         ["git", "-C", repo, "ls-tree", "-r", "--name-only", commit],
-        capture_output=True, text=True, check=True,
+        capture_output=True,
+        text=True,
+        check=True,
     )
     return [p for p in proc.stdout.splitlines() if p.endswith(".py")]
 
@@ -100,8 +105,7 @@ class StaticIndex:
     # file -> set of repo files it imports
     imports: dict[str, set[str]] = field(default_factory=dict)
 
-    def referencers_of(self, names: set[str],
-                       exclude: str | None = None) -> set[tuple[str, str]]:
+    def referencers_of(self, names: set[str], exclude: str | None = None) -> set[tuple[str, str]]:
         out: set[tuple[str, str]] = set()
         for n in names:
             out |= self.references.get(n, set())
@@ -123,9 +127,9 @@ class StaticIndex:
         return result
 
 
-def _extract_names_and_imports(source: str, path: str,
-                               py_files: set[str]
-                               ) -> tuple[dict[str, set[str]], set[str]]:
+def _extract_names_and_imports(
+    source: str, path: str, py_files: set[str]
+) -> tuple[dict[str, set[str]], set[str]]:
     """Returns ({name: {enclosing symbols}}, imported repo files)."""
     try:
         tree = ast.parse(source)
@@ -167,7 +171,11 @@ def _extract_names_and_imports(source: str, path: str,
                 base_parts = package.split("/") if package else []
                 up = node.level - 1
                 base = "/".join(base_parts[: len(base_parts) - up]) if up <= len(base_parts) else ""
-                module = f"{base.replace('/', '.')}.{node.module}" if node.module else base.replace("/", ".")
+                module = (
+                    f"{base.replace('/', '.')}.{node.module}"
+                    if node.module
+                    else base.replace("/", ".")
+                )
             else:
                 module = node.module or ""
             target = _module_to_path(module, py_files) if module else None
@@ -182,7 +190,7 @@ def _extract_names_and_imports(source: str, path: str,
 
 # per-process memo + optional DB cache (Fix 2): the index is a pure
 # function of (repo, commit), so it is computed at most once per commit.
-_INDEX_CACHE: dict[tuple[str, str], "StaticIndex"] = {}
+_INDEX_CACHE: dict[tuple[str, str], StaticIndex] = {}
 
 
 def build_static_index(repo: str, commit: str, store=None) -> StaticIndex:
@@ -195,8 +203,9 @@ def build_static_index(repo: str, commit: str, store=None) -> StaticIndex:
             index = StaticIndex(
                 commit=commit,
                 py_files=cached["py_files"],
-                references={n: {(f, s) for f, s in pairs}
-                            for n, pairs in cached["references"].items()},
+                references={
+                    n: {(f, s) for f, s in pairs} for n, pairs in cached["references"].items()
+                },
                 imports={f: set(v) for f, v in cached["imports"].items()},
             )
             _INDEX_CACHE[key] = index
@@ -204,7 +213,7 @@ def build_static_index(repo: str, commit: str, store=None) -> StaticIndex:
 
     py_files = list_py_files(repo, commit)
     py_set = set(py_files)
-    sources = git_show_many(repo, commit, py_files)   # one batched git call
+    sources = git_show_many(repo, commit, py_files)  # one batched git call
     index = StaticIndex(commit=commit, py_files=py_files)
     for path in py_files:
         source = sources.get(path)
@@ -213,15 +222,18 @@ def build_static_index(repo: str, commit: str, store=None) -> StaticIndex:
         names, imported = _extract_names_and_imports(source, path, py_set)
         index.imports[path] = imported
         for n, syms in names.items():
-            index.references.setdefault(n, set()).update(
-                (path, s) for s in syms)
+            index.references.setdefault(n, set()).update((path, s) for s in syms)
 
     if store is not None:
-        store.put_cached_index(commit, {
-            "py_files": py_files,
-            "references": {n: sorted([list(p) for p in pairs])
-                           for n, pairs in index.references.items()},
-            "imports": {f: sorted(v) for f, v in index.imports.items()},
-        })
+        store.put_cached_index(
+            commit,
+            {
+                "py_files": py_files,
+                "references": {
+                    n: sorted([list(p) for p in pairs]) for n, pairs in index.references.items()
+                },
+                "imports": {f: sorted(v) for f, v in index.imports.items()},
+            },
+        )
     _INDEX_CACHE[key] = index
     return index

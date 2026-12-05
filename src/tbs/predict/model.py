@@ -32,9 +32,15 @@ class LogisticModel:
         return [(v - m) / s for v, m, s in zip(x, self.means, self.stds)]
 
     # ---- training (full-batch gradient descent with L2) ----
-    def fit(self, X: list[list[float]], y: list[int],
-            epochs: int = 800, lr: float = 0.5, l2: float = 1e-3,
-            pos_weight: float | None = None) -> None:
+    def fit(
+        self,
+        X: list[list[float]],
+        y: list[int],
+        epochs: int = 800,
+        lr: float = 0.5,
+        l2: float = 1e-3,
+        pos_weight: float | None = None,
+    ) -> None:
         """pos_weight counteracts class imbalance (PLAN §4.3): the loss of a
         positive example is multiplied by it. Default: neg/pos ratio."""
         if not X:
@@ -76,15 +82,20 @@ class LogisticModel:
 
     # ---- persistence ----
     def to_json(self) -> str:
-        return json.dumps({
-            "weights": self.weights, "bias": self.bias,
-            "means": self.means, "stds": self.stds,
-            "feature_names": self.feature_names,
-            "trained_at": self.trained_at, "n_examples": self.n_examples,
-        })
+        return json.dumps(
+            {
+                "weights": self.weights,
+                "bias": self.bias,
+                "means": self.means,
+                "stds": self.stds,
+                "feature_names": self.feature_names,
+                "trained_at": self.trained_at,
+                "n_examples": self.n_examples,
+            }
+        )
 
     @staticmethod
-    def from_json(text: str) -> "LogisticModel":
+    def from_json(text: str) -> LogisticModel:
         d = json.loads(text)
         m = LogisticModel(len(d["weights"]), d["feature_names"])
         m.weights, m.bias = d["weights"], d["bias"]
@@ -95,5 +106,4 @@ class LogisticModel:
 
     def explain(self) -> list[tuple[str, float]]:
         """Coefficients sorted by |weight| — readable reasons for trust."""
-        return sorted(zip(self.feature_names, self.weights),
-                     key=lambda t: -abs(t[1]))
+        return sorted(zip(self.feature_names, self.weights), key=lambda t: -abs(t[1]))

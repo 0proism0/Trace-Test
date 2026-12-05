@@ -29,7 +29,7 @@ from tbs.diff.classify import FileKind
 from tbs.diff.git_diff import DiffResult
 from tbs.diff.imports import StaticIndex, build_static_index, git_show_many, source_at
 from tbs.diff.symbols import MODULE_SYMBOL, semantic_diff
-from tbs.recorder.runner import TestTrace, env_fingerprint
+from tbs.recorder.runner import env_fingerprint
 from tbs.store.db import SQLiteTraceStore
 
 CONSERVATIVE_CONFIG_PATTERNS = (".env",)
@@ -37,9 +37,9 @@ CONSERVATIVE_CONFIG_PATTERNS = (".env",)
 
 @dataclass
 class Selection:
-    tests: list[str]                     # final sorted selection (incl. canaries)
-    full_run: bool                       # True => just run everything
-    reasons: dict[str, list[str]]        # test_id -> why it was selected
+    tests: list[str]  # final sorted selection (incl. canaries)
+    full_run: bool  # True => just run everything
+    reasons: dict[str, list[str]]  # test_id -> why it was selected
     notes: list[str] = field(default_factory=list)
     canaries: list[str] = field(default_factory=list)
     snapshot_commit: str | None = None
@@ -48,8 +48,7 @@ class Selection:
 class _Ctx:
     """Lazily-built per-selection context (static index, snapshot helpers)."""
 
-    def __init__(self, diff: DiffResult, store: SQLiteTraceStore, repo: str,
-                 snapshot):
+    def __init__(self, diff: DiffResult, store: SQLiteTraceStore, repo: str, snapshot):
         self.diff = diff
         self.store = store
         self.repo = repo
@@ -59,8 +58,7 @@ class _Ctx:
         # changed file (dominant cost on wide diffs / deep bases)
         self._src_old: dict[str, str | None] = {}
         self._src_new: dict[str, str | None] = {}
-        paths = [c.path for c in diff.by_kind(FileKind.CODE)
-                 if c.status not in {"D", "R"}]
+        paths = [c.path for c in diff.by_kind(FileKind.CODE) if c.status not in {"D", "R"}]
         if paths:
             self._src_old = git_show_many(repo, diff.base, paths)
             self._src_new = (
@@ -98,7 +96,8 @@ class _Ctx:
     def static_index(self) -> StaticIndex:
         if self._static_index is None:
             self._static_index = build_static_index(
-                self.repo, self.snapshot.commit, store=self.store)
+                self.repo, self.snapshot.commit, store=self.store
+            )
         return self._static_index
 
     def coverers_of_file(self, path: str) -> set[str]:
@@ -148,18 +147,30 @@ class _Ctx:
         return out
 
 
-def select(diff: DiffResult, store: SQLiteTraceStore, repo: str,
-           canary_rate: float = 0.05, seed: int | None = None) -> Selection:
+def select(
+    diff: DiffResult,
+    store: SQLiteTraceStore,
+    repo: str,
+    canary_rate: float = 0.05,
+    seed: int | None = None,
+) -> Selection:
     # R4: snapshot resolution
     snapshot = store.nearest_snapshot(repo, diff.base)
     if snapshot is None:
-        return Selection([], full_run=True, reasons={},
-                         notes=[f"R4: no trace snapshot within walk distance of "
-                                f"{diff.base[:8]} -> full run"])
+        return Selection(
+            [],
+            full_run=True,
+            reasons={},
+            notes=[f"R4: no trace snapshot within walk distance of {diff.base[:8]} -> full run"],
+        )
     if snapshot.env_fingerprint != env_fingerprint(repo):
-        return Selection([], full_run=True, reasons={},
-                         notes=[f"R4: env fingerprint changed -> full run"],
-                         snapshot_commit=snapshot.commit)
+        return Selection(
+            [],
+            full_run=True,
+            reasons={},
+            notes=["R4: env fingerprint changed -> full run"],
+            snapshot_commit=snapshot.commit,
+        )
 
     ctx = _Ctx(diff, store, repo, snapshot)
     selected: dict[str, list[str]] = {}
@@ -172,10 +183,11 @@ def select(diff: DiffResult, store: SQLiteTraceStore, repo: str,
     # ---- R2/R2b: config / data / unknown changes --------------------------
     for c in diff.changes:
         if c.kind == FileKind.CONFIG:
-            if any(c.path.startswith(p) or f"/{p}" in c.path
-                   for p in CONSERVATIVE_CONFIG_PATTERNS):
-                notes.append(f"R2: {c.path} is env-level config -> select all "
-                             f"(framework machinery may read it before tests)")
+            if any(c.path.startswith(p) or f"/{p}" in c.path for p in CONSERVATIVE_CONFIG_PATTERNS):
+                notes.append(
+                    f"R2: {c.path} is env-level config -> select all "
+                    f"(framework machinery may read it before tests)"
+                )
                 add(ctx.all_tests, f"R2: env config changed ({c.path})")
             else:
                 readers = ctx.readers_of(c.path)
@@ -183,8 +195,9 @@ def select(diff: DiffResult, store: SQLiteTraceStore, repo: str,
                     add(readers, f"R2: reads changed config {c.path}")
                     notes.append(f"R2: {c.path} -> {len(readers)} recorded reader(s)")
                 else:
-                    notes.append(f"R2: {c.path} has no recorded readers -> "
-                                 f"no selection beyond canaries")
+                    notes.append(
+                        f"R2: {c.path} has no recorded readers -> no selection beyond canaries"
+                    )
         elif c.kind in (FileKind.DATA, FileKind.UNKNOWN):
             notes.append(f"R2b: non-code file {c.path} ({c.kind.value}) -> select all")
             add(ctx.all_tests, f"R2b: {c.kind.value} file changed ({c.path})")
@@ -216,8 +229,7 @@ def select(diff: DiffResult, store: SQLiteTraceStore, repo: str,
         k = max(1, int(len(unselected) * canary_rate))
         canaries = sorted(rng.sample(unselected, min(k, len(unselected))))
         for cn in canaries:
-            selected.setdefault(cn, []).append(
-                "R7: canary (unselected, run for safety monitoring)")
+            selected.setdefault(cn, []).append("R7: canary (unselected, run for safety monitoring)")
 
     return Selection(
         tests=sorted(selected),
@@ -268,8 +280,10 @@ def _select_modified(ctx: _Ctx, c, add, notes) -> None:
         return
 
     if not change.changed_symbols and not change.added:
-        notes.append(f"R6: {c.path} changed textually but not semantically "
-                     f"(comments/formatting) -> no selection")
+        notes.append(
+            f"R6: {c.path} changed textually but not semantically "
+            f"(comments/formatting) -> no selection"
+        )
         return
 
     # module-level changes (imports, constants)
@@ -292,11 +306,16 @@ def _select_modified(ctx: _Ctx, c, add, notes) -> None:
                 refs = ctx.static_index().referencers_of(member_names, exclude=c.path)
                 targets = ctx.tests_touching_refs(refs)
                 if targets:
-                    add(targets, f"R5: references changed member of {sym}: "
-                                 f"{', '.join(sorted(member_names))}")
-                    notes.append(f"R5: {c.path}:{sym} members "
-                                 f"[{', '.join(sorted(member_names))}] -> "
-                                 f"{len(targets)} test(s) via reference index")
+                    add(
+                        targets,
+                        f"R5: references changed member of {sym}: "
+                        f"{', '.join(sorted(member_names))}",
+                    )
+                    notes.append(
+                        f"R5: {c.path}:{sym} members "
+                        f"[{', '.join(sorted(member_names))}] -> "
+                        f"{len(targets)} test(s) via reference index"
+                    )
                     handled = True
             if not handled and member_names:
                 # members changed but nobody references them by name: stay
@@ -304,12 +323,13 @@ def _select_modified(ctx: _Ctx, c, add, notes) -> None:
                 importers = ctx.static_index().importers_of(c.path, transitive_depth=2)
                 targets = ctx.tests_touching_files(importers)
                 if targets:
-                    add(targets, f"R6: import-time change in {c.path}:{sym} "
-                                 f"-> importer closure")
+                    add(targets, f"R6: import-time change in {c.path}:{sym} -> importer closure")
                     handled = True
             if not handled:
-                notes.append(f"R6: changed symbol {sym} in {c.path} has no covering "
-                             f"test (dead code or untested)")
+                notes.append(
+                    f"R6: changed symbol {sym} in {c.path} has no covering "
+                    f"test (dead code or untested)"
+                )
         if sym in change.deleted:
             # static supplement: who references the dead name?
             short_name = sym.rsplit(".", 1)[-1]
@@ -336,11 +356,14 @@ def _select_module_level(ctx: _Ctx, c, change, add, notes) -> None:
         names = ", ".join(sorted(change.changed_module_names))
         if targets:
             add(targets, f"R5: references changed module-level name(s): {names}")
-            notes.append(f"R5: {c.path} names [{names}] -> {len(targets)} test(s) "
-                         f"via static reference index")
+            notes.append(
+                f"R5: {c.path} names [{names}] -> {len(targets)} test(s) via static reference index"
+            )
         else:
-            notes.append(f"R5: changed names [{names}] in {c.path} have no "
-                         f"referencers -> select all (unknown risk)")
+            notes.append(
+                f"R5: changed names [{names}] in {c.path} have no "
+                f"referencers -> select all (unknown risk)"
+            )
             add(ctx.all_tests, f"R5: unreferenced module-level change in {c.path}")
     else:
         # import statements / non-assignment module code changed
@@ -349,8 +372,7 @@ def _select_module_level(ctx: _Ctx, c, change, add, notes) -> None:
         if targets:
             add(targets, f"R6: module-level change in {c.path} -> importer closure")
         else:
-            notes.append(f"R6: module-level change in {c.path}, no importers found "
-                         f"-> select all")
+            notes.append(f"R6: module-level change in {c.path}, no importers found -> select all")
             add(ctx.all_tests, f"R6: untraced module-level change in {c.path}")
 
             add(ctx.all_tests, f"R6: untraced module-level change in {c.path}")

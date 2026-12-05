@@ -11,6 +11,7 @@ outcomes were recorded during the original audit (full suite => complete).
 
 from __future__ import annotations
 
+import subprocess
 from dataclasses import dataclass, field
 
 from tbs.diff.git_diff import get_diff
@@ -38,8 +39,8 @@ class ReplayReport:
 
 def _latest_outcomes(store: SQLiteTraceStore, commit: str) -> dict[str, str]:
     rows = store.con.execute(
-        "SELECT test_id, outcome FROM outcomes WHERE commit_hash = ? "
-        "ORDER BY recorded_at", (commit,),
+        "SELECT test_id, outcome FROM outcomes WHERE commit_hash = ? ORDER BY recorded_at",
+        (commit,),
     ).fetchall()
     latest: dict[str, str] = {}
     for tid, outcome in rows:
@@ -47,8 +48,9 @@ def _latest_outcomes(store: SQLiteTraceStore, commit: str) -> dict[str, str]:
     return latest
 
 
-def replay(store: SQLiteTraceStore, repo: str, canary_rate: float = 0.0,
-           seed: int = 42) -> ReplayReport:
+def replay(
+    store: SQLiteTraceStore, repo: str, canary_rate: float = 0.0, seed: int = 42
+) -> ReplayReport:
     """Replay every audited range with the current policy code."""
     report = ReplayReport()
     audits = store.con.execute(
@@ -64,19 +66,26 @@ def replay(store: SQLiteTraceStore, repo: str, canary_rate: float = 0.0,
             sel = select(diff, store, repo=repo, canary_rate=canary_rate, seed=seed)
             outcomes = _latest_outcomes(store, commit)
             baseline_failures = store.failing_tests_at(base, repo=repo)
-            failures = {t for t, o in outcomes.items()
-                        if o in ("failed", "error")
-                        and t not in flaky_set
-                        and t not in baseline_failures}
+            failures = {
+                t
+                for t, o in outcomes.items()
+                if o in ("failed", "error") and t not in flaky_set and t not in baseline_failures
+            }
             missed = sorted(failures - set(sel.tests)) if not sel.full_run else []
-            report.rows.append(ReplayRow(
-                range_desc=range_desc, commit=commit,
-                selected=len(sel.tests), failures=len(failures), missed=missed,
-                note="full-run fallback" if sel.full_run else "",
-            ))
+            report.rows.append(
+                ReplayRow(
+                    range_desc=range_desc,
+                    commit=commit,
+                    selected=len(sel.tests),
+                    failures=len(failures),
+                    missed=missed,
+                    note="full-run fallback" if sel.full_run else "",
+                )
+            )
             report.total_selected += len(sel.tests)
             report.total_missed += len(missed)
-        except Exception as e:  # a range may reference since-deleted branches
+        except subprocess.CalledProcessError as e:
+            # a range may reference since-deleted branches
             report.errors.append(f"{range_desc}: {e}")
     return report
 
@@ -84,13 +93,16 @@ def replay(store: SQLiteTraceStore, repo: str, canary_rate: float = 0.0,
 def format_report(report: ReplayReport) -> str:
     lines = [f"{'range':38} {'sel':>5} {'fail':>5} {'miss':>5}  note"]
     for r in report.rows:
-        lines.append(f"{r.range_desc:38} {r.selected:>5} {r.failures:>5} "
-                     f"{len(r.missed):>5}  {r.note}")
+        lines.append(
+            f"{r.range_desc:38} {r.selected:>5} {r.failures:>5} {len(r.missed):>5}  {r.note}"
+        )
         for m in r.missed:
             lines.append(f"    WOULD MISS: {m}")
-    lines.append(f"TOTAL: {len(report.rows)} replayed, "
-                 f"{report.total_selected} selected, "
-                 f"{report.total_missed} would-miss")
+    lines.append(
+        f"TOTAL: {len(report.rows)} replayed, "
+        f"{report.total_selected} selected, "
+        f"{report.total_missed} would-miss"
+    )
     for e in report.errors:
         lines.append(f"  (skipped: {e})")
     return "\n".join(lines)

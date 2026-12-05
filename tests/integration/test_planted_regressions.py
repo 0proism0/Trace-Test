@@ -48,8 +48,7 @@ def test_expected_failures_are_selected(store, branch):
         return  # full run is always safe
     missing = set(spec["expected_failures"]) - set(sel.tests)
     assert not missing, (
-        f"FALSE SKIP on {branch}: selector missed {sorted(missing)}. "
-        f"Notes: {sel.notes}"
+        f"FALSE SKIP on {branch}: selector missed {sorted(missing)}. Notes: {sel.notes}"
     )
 
 
@@ -78,9 +77,15 @@ def test_auth_change_does_not_select_everything(store):
     assert len(sel.tests) < total, "narrow change selected the entire suite"
 
 
-@pytest.mark.parametrize("branch", [
-    "reg-11-item-count", "reg-12-available", "reg-13-sent-to", "reg-14-order-history",
-])
+@pytest.mark.parametrize(
+    "branch",
+    [
+        "reg-11-item-count",
+        "reg-12-available",
+        "reg-13-sent-to",
+        "reg-14-order-history",
+    ],
+)
 def test_symbol_level_savings(store, branch):
     """Symbol-level selection must beat file-level: a one-function change in a
     multi-function module must not select every test covering that file."""

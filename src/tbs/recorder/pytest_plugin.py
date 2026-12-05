@@ -49,17 +49,19 @@ def _tracking_open(orig):
         if _tracking and "r" in mode and not any(m in mode for m in "wax+"):
             _record_read(file)
         return f
+
     return wrapper
 
 
 def pytest_configure(config: pytest.Config) -> None:
     global _repo, _cov
-    _repo = os.environ.get("TBS_REPO") or str(config.rootdir)
+    # pytest 9 renamed Config.rootdir -> rootpath; support both
+    root = getattr(config, "rootpath", None) or getattr(config, "rootdir", ".")
+    _repo = os.environ.get("TBS_REPO") or str(root)
     # ONE collector per worker, reused across tests. Measured on Flask
     # (490 tests): per-test Coverage() construction cost ~7s of ~9s total
     # overhead; tracing itself costs <1s. source= limits tracing to the repo.
-    _cov = coverage.Coverage(data_file=None, config_file=False, branch=False,
-                             source=[_repo])
+    _cov = coverage.Coverage(data_file=None, config_file=False, branch=False, source=[_repo])
     builtins.open = _tracking_open(_orig_builtins_open)
     io.open = _tracking_open(_orig_io_open)
 
@@ -74,14 +76,13 @@ def pytest_runtest_setup(item: pytest.Item) -> None:
     global _tracking
     _read_files.clear()
     if _cov is not None:
-        _cov.erase()    # clear previous test's data, keep the collector
+        _cov.erase()  # clear previous test's data, keep the collector
         _cov.start()
     _tracking = True
 
 
 @pytest.hookimpl(trylast=True)
 def pytest_runtest_teardown(item: pytest.Item) -> None:
-    global _cov
     if _cov is None:
         return
     _cov.stop()
@@ -89,7 +90,7 @@ def pytest_runtest_teardown(item: pytest.Item) -> None:
     data = _cov.get_data()
     for fname in data.measured_files():
         rel = os.path.relpath(fname, _repo)
-        if rel.startswith(".."):    # interpreter / site-packages: skip
+        if rel.startswith(".."):  # interpreter / site-packages: skip
             continue
         lines = data.lines(fname) or []
         cov_map[rel.replace(os.sep, "/")] = sorted(lines)

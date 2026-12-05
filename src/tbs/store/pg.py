@@ -17,7 +17,7 @@ import zlib
 from urllib.parse import urlparse
 
 from tbs.recorder.runner import TraceRecord
-from tbs.store.db import TraceStore, _pack, _pack_strs, _unpack, _unpack_strs, _union_records
+from tbs.store.db import TraceStore, _pack, _pack_strs, _union_records, _unpack, _unpack_strs
 
 _DDL = """
 CREATE TABLE IF NOT EXISTS snapshots (
@@ -51,12 +51,14 @@ CREATE TABLE IF NOT EXISTS index_cache (
 
 class PostgresTraceStore(TraceStore):
     def __init__(self, dsn: str):
-        import pg8000.dbapi
+        import pg8000.dbapi  # type: ignore[import-not-found]
 
         u = urlparse(dsn)
         self.con = pg8000.dbapi.connect(
-            user=u.username, password=u.password,
-            host=u.hostname or "localhost", port=u.port or 5432,
+            user=u.username,
+            password=u.password,
+            host=u.hostname or "localhost",
+            port=u.port or 5432,
             database=u.path.lstrip("/"),
         )
         self.con.autocommit = True
@@ -85,9 +87,13 @@ class PostgresTraceStore(TraceStore):
             "env_fingerprint=EXCLUDED.env_fingerprint, "
             "recorded_at=EXCLUDED.recorded_at, duration_ms=EXCLUDED.duration_ms, "
             "record_json=EXCLUDED.record_json",
-            (record.commit, record.env_fingerprint, record.recorded_at,
-             record.duration_ms_total,
-             zlib.compress(record.to_json().encode())),
+            (
+                record.commit,
+                record.env_fingerprint,
+                record.recorded_at,
+                record.duration_ms_total,
+                zlib.compress(record.to_json().encode()),
+            ),
         )
         self._exec("DELETE FROM trace_files WHERE commit_hash = ?", (record.commit,))
         by_file: dict[str, set[str]] = {}
@@ -95,24 +101,34 @@ class PostgresTraceStore(TraceStore):
             for fpath in t.coverage:
                 by_file.setdefault(fpath, set()).add(t.test_id)
         for fpath, tids in by_file.items():
-            self._exec("INSERT INTO trace_files VALUES (?, ?, ?)",
-                       (record.commit, fpath, _pack_strs(tids)))
+            self._exec(
+                "INSERT INTO trace_files VALUES (?, ?, ?)", (record.commit, fpath, _pack_strs(tids))
+            )
         for t in record.tests.values():
-            self._exec("INSERT INTO outcomes VALUES (?, ?, ?, ?, ?)",
-                       (record.commit, t.test_id, t.outcome, t.duration_ms, time.time()))
+            self._exec(
+                "INSERT INTO outcomes VALUES (?, ?, ?, ?, ?)",
+                (record.commit, t.test_id, t.outcome, t.duration_ms, time.time()),
+            )
 
     def get_snapshot(self, commit: str) -> TraceRecord | None:
-        rows = self._exec("SELECT record_json FROM snapshots WHERE commit_hash = ?",
-                          (commit,))
-        return TraceRecord.from_json(zlib.decompress(bytes(rows[0][0])).decode()) \
-            if rows else None
+        rows = self._exec("SELECT record_json FROM snapshots WHERE commit_hash = ?", (commit,))
+        return TraceRecord.from_json(zlib.decompress(bytes(rows[0][0])).decode()) if rows else None
 
     def nearest_snapshot(self, repo: str, commit: str, max_walk: int = 50) -> TraceRecord | None:
         try:
             out = subprocess.run(
-                ["git", "-C", repo, "rev-list", "--first-parent",
-                 f"--max-count={max_walk}", commit],
-                check=True, capture_output=True, text=True,
+                [
+                    "git",
+                    "-C",
+                    repo,
+                    "rev-list",
+                    "--first-parent",
+                    f"--max-count={max_walk}",
+                    commit,
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
             )
         except subprocess.CalledProcessError:
             return None
@@ -134,34 +150,50 @@ class PostgresTraceStore(TraceStore):
         return out
 
     def files_with_no_coverage(self, commit: str, files: list[str]) -> set[str]:
-        covered = {r[0] for r in self._exec(
-            "SELECT file_path FROM trace_files WHERE commit_hash = ?", (commit,))}
+        covered = {
+            r[0]
+            for r in self._exec(
+                "SELECT file_path FROM trace_files WHERE commit_hash = ?", (commit,)
+            )
+        }
         return set(files) - covered
 
     def all_tests(self, commit: str) -> set[str]:
         out: set[str] = set()
         for (blob,) in self._exec(
-                "SELECT test_ids FROM trace_files WHERE commit_hash = ?", (commit,)):
+            "SELECT test_ids FROM trace_files WHERE commit_hash = ?", (commit,)
+        ):
             out |= _unpack_strs(bytes(blob))
         return out
 
     # ---- outcomes / stability / audit ----
     def put_outcomes(self, commit: str, outcomes: dict[str, tuple[str, int]]) -> None:
         for tid, (o, d) in outcomes.items():
-            self._exec("INSERT INTO outcomes VALUES (?, ?, ?, ?, ?)",
-                       (commit, tid, o, d, time.time()))
+            self._exec(
+                "INSERT INTO outcomes VALUES (?, ?, ?, ?, ?)", (commit, tid, o, d, time.time())
+            )
 
     def _update_stability(self, record: TraceRecord) -> None:
         for t in record.tests.values():
             symset = {(f, s) for f, syms in t.symbols.items() for s in syms}
             rows = self._exec(
                 "SELECT runs, union_json, inter_json FROM test_stability "
-                "WHERE commit_hash = ? AND test_id = ?", (record.commit, t.test_id))
+                "WHERE commit_hash = ? AND test_id = ?",
+                (record.commit, t.test_id),
+            )
             if not rows:
                 self._exec(
                     "INSERT INTO test_stability VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    (record.commit, t.test_id, 1, len(symset), len(symset),
-                     _pack(symset), _pack(symset)))
+                    (
+                        record.commit,
+                        t.test_id,
+                        1,
+                        len(symset),
+                        len(symset),
+                        _pack(symset),
+                        _pack(symset),
+                    ),
+                )
             else:
                 runs, uj, ij = rows[0]
                 union = _unpack(bytes(uj)) | symset
@@ -170,13 +202,23 @@ class PostgresTraceStore(TraceStore):
                     "UPDATE test_stability SET runs = ?, union_count = ?, "
                     "intersection_count = ?, union_json = ?, inter_json = ? "
                     "WHERE commit_hash = ? AND test_id = ?",
-                    (runs + 1, len(union), len(inter), _pack(union), _pack(inter),
-                     record.commit, t.test_id))
+                    (
+                        runs + 1,
+                        len(union),
+                        len(inter),
+                        _pack(union),
+                        _pack(inter),
+                        record.commit,
+                        t.test_id,
+                    ),
+                )
 
     def flaky_tests(self, commit: str | None = None):
-        q = ("SELECT test_id, SUM(outcome = 'passed'), "
-             "SUM(outcome IN ('failed','error')) FROM outcomes ")
-        params = ()
+        q = (
+            "SELECT test_id, SUM(outcome = 'passed'), "
+            "SUM(outcome IN ('failed','error')) FROM outcomes "
+        )
+        params: tuple = ()
         if commit:
             q += "WHERE commit_hash = ? "
             params = (commit,)
@@ -192,29 +234,47 @@ class PostgresTraceStore(TraceStore):
     def volatility(self, commit: str):
         rows = self._exec(
             "SELECT test_id, runs, union_count, intersection_count "
-            "FROM test_stability WHERE commit_hash = ?", (commit,))
+            "FROM test_stability WHERE commit_hash = ?",
+            (commit,),
+        )
         return sorted(
-            [(tid, runs, (inter / union) if union else 1.0)
-             for tid, runs, union, inter in rows],
-            key=lambda x: x[2])
+            [(tid, runs, (inter / union) if union else 1.0) for tid, runs, union, inter in rows],
+            key=lambda x: x[2],
+        )
 
-    def put_audit(self, commit: str, range_desc: str, full_run: bool,
-                  selected_count: int, failure_count: int, missed: list[str],
-                  flaky_missed: list[str] | None = None) -> None:
+    def put_audit(
+        self,
+        commit: str,
+        range_desc: str,
+        full_run: bool,
+        selected_count: int,
+        failure_count: int,
+        missed: list[str],
+        flaky_missed: list[str] | None = None,
+    ) -> None:
         self._exec(
             "INSERT INTO audit_log (commit_hash, range_desc, full_run, "
             "selected_count, failure_count, missed_json, flaky_missed_json, "
             "recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (commit, range_desc, int(full_run), selected_count, failure_count,
-             json.dumps(sorted(missed)), json.dumps(sorted(flaky_missed or [])),
-             time.time()))
+            (
+                commit,
+                range_desc,
+                int(full_run),
+                selected_count,
+                failure_count,
+                json.dumps(sorted(missed)),
+                json.dumps(sorted(flaky_missed or [])),
+                time.time(),
+            ),
+        )
 
     def audit_summary(self) -> tuple[int, int]:
         rows = self._exec("SELECT missed_json FROM audit_log WHERE full_run = 0")
         return len(rows), sum(len(json.loads(r[0])) for r in rows)
 
-    def failing_tests_at(self, commit: str, repo: str | None = None,
-                         max_walk: int = 50) -> set[str]:
+    def failing_tests_at(
+        self, commit: str, repo: str | None = None, max_walk: int = 50
+    ) -> set[str]:
         target = commit
         if repo is not None:
             snap = self.nearest_snapshot(repo, commit, max_walk)
@@ -223,23 +283,23 @@ class PostgresTraceStore(TraceStore):
             target = snap.commit
         latest: dict[str, str] = {}
         for tid, outcome in self._exec(
-            "SELECT test_id, outcome FROM outcomes WHERE commit_hash = ? "
-            "ORDER BY recorded_at", (target,),
+            "SELECT test_id, outcome FROM outcomes WHERE commit_hash = ? ORDER BY recorded_at",
+            (target,),
         ):
             latest[tid] = outcome
         return {tid for tid, o in latest.items() if o in ("failed", "error")}
 
     # ---- cache / retention ----
     def get_cached_index(self, commit: str) -> dict | None:
-        rows = self._exec("SELECT payload FROM index_cache WHERE commit_hash = ?",
-                          (commit,))
+        rows = self._exec("SELECT payload FROM index_cache WHERE commit_hash = ?", (commit,))
         return json.loads(zlib.decompress(bytes(rows[0][0])).decode()) if rows else None
 
     def put_cached_index(self, commit: str, payload: dict) -> None:
         self._exec(
             "INSERT INTO index_cache VALUES (?, ?) ON CONFLICT (commit_hash) "
             "DO UPDATE SET payload = EXCLUDED.payload",
-            (commit, zlib.compress(json.dumps(payload).encode())))
+            (commit, zlib.compress(json.dumps(payload).encode())),
+        )
 
     def prune_snapshots(self, keep: int = 10) -> int:
         rows = self._exec("SELECT commit_hash FROM snapshots ORDER BY recorded_at DESC")

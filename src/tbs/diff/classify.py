@@ -7,11 +7,11 @@ from pathlib import PurePosixPath
 
 
 class FileKind(Enum):
-    CODE = "code"            # source .py
+    CODE = "code"  # source .py
     TEST_CODE = "test_code"  # test .py (a changed test always selects itself)
-    CONFIG = "config"        # yaml/toml/ini/env — may affect behavior, not in coverage
-    DATA = "data"            # json/csv/sql/fixtures
-    UNKNOWN = "unknown"      # anything else -> conservative
+    CONFIG = "config"  # yaml/toml/ini/env — may affect behavior, not in coverage
+    DATA = "data"  # json/csv/sql/fixtures
+    UNKNOWN = "unknown"  # anything else -> conservative
 
 
 CONFIG_SUFFIXES = {".yaml", ".yml", ".toml", ".ini", ".cfg"}
@@ -20,7 +20,9 @@ TEST_DIR_NAMES = {"tests", "test", "testing"}
 TEST_FILE_PREFIX = "test_"
 
 
-def classify(path: str, source_roots: tuple[str, ...] = (), test_roots: tuple[str, ...] = ()) -> FileKind:
+def classify(
+    path: str, source_roots: tuple[str, ...] = (), test_roots: tuple[str, ...] = ()
+) -> FileKind:
     """Classify a repo-relative POSIX path.
 
     source_roots / test_roots allow explicit overrides, e.g. ("app/",) / ("tests/",).

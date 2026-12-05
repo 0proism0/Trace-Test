@@ -9,11 +9,11 @@ import sys
 from pathlib import Path
 
 from tbs.diff.git_diff import get_diff
-from tbs.recorder.delta import record as record_delta
 from tbs.predict.features import FeatureExtractor
 from tbs.predict.model import LogisticModel  # noqa: F401 (re-export for scripts)
 from tbs.predict.replay import format_report, replay
 from tbs.predict.train import load_model, train
+from tbs.recorder.delta import record as record_delta
 from tbs.recorder.runner import run_and_record
 from tbs.report.stats import format_risk
 from tbs.select.engine import select as run_select
@@ -23,9 +23,11 @@ from tbs.store.db import SQLiteTraceStore
 def _store(repo: str):
     """Store factory: Postgres when TBS_PG_DSN is set (Phase 5), else SQLite."""
     import os
+
     dsn = os.environ.get("TBS_PG_DSN")
     if dsn:
         from tbs.store.pg import PostgresTraceStore
+
         return PostgresTraceStore(dsn)
     return SQLiteTraceStore(Path(repo).resolve() / ".tbs" / "traces.db")
 
@@ -37,8 +39,13 @@ def _cmd_diff(args: argparse.Namespace) -> int:
             "base": result.base,
             "head": result.head,
             "changes": [
-                {"path": c.path, "kind": c.kind.value, "status": c.status,
-                 "old_path": c.old_path, "lines": sorted(c.added_lines)}
+                {
+                    "path": c.path,
+                    "kind": c.kind.value,
+                    "status": c.status,
+                    "old_path": c.old_path,
+                    "lines": sorted(c.added_lines),
+                }
                 for c in result.changes
             ],
         }
@@ -58,25 +65,30 @@ def _cmd_record(args: argparse.Namespace) -> int:
         k, _, n = args.shard.partition("/")
         shard = (int(k), int(n))
     if args.delta or shard:
-        stats = record_delta(args.repo, store,
-                             python=args.python or sys.executable,
-                             delta=args.delta, shard=shard)
-        print(f"{stats.mode}: {stats.rerecorded} re-recorded, "
-              f"{stats.total} total at {stats.commit[:8]} "
-              f"({stats.duration_ms} ms)", file=sys.stderr)
+        stats = record_delta(
+            args.repo, store, python=args.python or sys.executable, delta=args.delta, shard=shard
+        )
+        print(
+            f"{stats.mode}: {stats.rerecorded} re-recorded, "
+            f"{stats.total} total at {stats.commit[:8]} "
+            f"({stats.duration_ms} ms)",
+            file=sys.stderr,
+        )
         store.close()
         return 0
     for i in range(args.repeat):
-        print(f"recording traces in {args.repo} "
-              f"(run {i + 1}/{args.repeat}) ...", file=sys.stderr)
-        record = run_and_record(args.repo, python=args.python or sys.executable,
-                                pytest_args=_pytest_args(args))
-        store.put_snapshot(record)   # repeated runs merge by union (Phase 3)
+        print(f"recording traces in {args.repo} (run {i + 1}/{args.repeat}) ...", file=sys.stderr)
+        record = run_and_record(
+            args.repo, python=args.python or sys.executable, pytest_args=_pytest_args(args)
+        )
+        store.put_snapshot(record)  # repeated runs merge by union (Phase 3)
     store.close()
     failed = [t for t in record.tests.values() if t.outcome != "passed"]
-    print(f"recorded {len(record.tests)} tests at {record.commit[:8]} "
-          f"({record.duration_ms_total} ms last run, {len(failed)} non-passing)",
-          file=sys.stderr)
+    print(
+        f"recorded {len(record.tests)} tests at {record.commit[:8]} "
+        f"({record.duration_ms_total} ms last run, {len(failed)} non-passing)",
+        file=sys.stderr,
+    )
     return 0
 
 
@@ -85,10 +97,10 @@ def _cmd_audit(args: argparse.Namespace) -> int:
     and record any false skips. This is the instrument that measures safety."""
     diff, sel = _resolve_selection(args)
     repo = Path(args.repo).resolve()
-    record = run_and_record(str(repo), python=args.python or sys.executable,
-                            pytest_args=_pytest_args(args))
-    failures = {t.test_id for t in record.tests.values()
-                if t.outcome in ("failed", "error")}
+    record = run_and_record(
+        str(repo), python=args.python or sys.executable, pytest_args=_pytest_args(args)
+    )
+    failures = {t.test_id for t in record.tests.values() if t.outcome in ("failed", "error")}
 
     store = _store(args.repo)
     # DeFlaker rule: a failure of a QUARANTINED-FLAKY test that was not
@@ -99,24 +111,25 @@ def _cmd_audit(args: argparse.Namespace) -> int:
     # regressions introduced by this change (real projects always have some).
     baseline_failures = store.failing_tests_at(diff.base, repo=str(repo))
     raw_missed = sorted(failures - set(sel.tests)) if not sel.full_run else []
-    missed = [m for m in raw_missed
-              if m not in flaky_set and m not in baseline_failures]
+    missed = [m for m in raw_missed if m not in flaky_set and m not in baseline_failures]
     flaky_missed = [m for m in raw_missed if m in flaky_set]
-    pre_existing = [m for m in raw_missed
-                    if m not in flaky_set and m in baseline_failures]
+    pre_existing = [m for m in raw_missed if m not in flaky_set and m in baseline_failures]
 
-    store.put_outcomes(record.commit, {
-        t.test_id: (t.outcome, t.duration_ms) for t in record.tests.values()
-    })
-    store.put_audit(record.commit, args.range, sel.full_run,
-                    len(sel.tests), len(failures), missed, flaky_missed)
+    store.put_outcomes(
+        record.commit, {t.test_id: (t.outcome, t.duration_ms) for t in record.tests.values()}
+    )
+    store.put_audit(
+        record.commit, args.range, sel.full_run, len(sel.tests), len(failures), missed, flaky_missed
+    )
     n_audits, total_missed = store.audit_summary()
     store.close()
 
-    print(f"audit {args.range}: {len(failures)} failure(s), "
-          f"selector picked {len(sel.tests)} test(s), "
-          f"{'FULL RUN (safe)' if sel.full_run else f'{len(missed)} MISSED'}",
-          file=sys.stderr)
+    print(
+        f"audit {args.range}: {len(failures)} failure(s), "
+        f"selector picked {len(sel.tests)} test(s), "
+        f"{'FULL RUN (safe)' if sel.full_run else f'{len(missed)} MISSED'}",
+        file=sys.stderr,
+    )
     for m in missed:
         print(f"  FALSE SKIP: {m}", file=sys.stderr)
     for m in flaky_missed:
@@ -131,8 +144,7 @@ def _cmd_prune(args: argparse.Namespace) -> int:
     store = _store(args.repo)
     deleted = store.prune_snapshots(keep=args.keep)
     store.close()
-    print(f"pruned {deleted} old snapshot(s); kept newest {args.keep} "
-          f"(outcomes preserved)")
+    print(f"pruned {deleted} old snapshot(s); kept newest {args.keep} (outcomes preserved)")
     return 0
 
 
@@ -154,22 +166,27 @@ def _cmd_stats(args: argparse.Namespace) -> int:
             out.append("flaky tests: none detected (need >= 2 runs per commit)")
 
     if args.volatility or not any([args.risk, args.flaky, args.volatility]):
-        head = subprocess.run(["git", "-C", args.repo, "rev-parse", "HEAD"],
-                              capture_output=True, text=True).stdout.strip()
+        head = subprocess.run(
+            ["git", "-C", args.repo, "rev-parse", "HEAD"],
+            check=False,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
         snap = store.nearest_snapshot(args.repo, head)
         if snap:
             vol = store.volatility(snap.commit)
             multi = [(t, r, j) for t, r, j in vol if r > 1]
             if multi:
                 unstable = [(t, r, j) for t, r, j in multi if j < 0.9]
-                out.append(f"trace stability at {snap.commit[:8]}: "
-                           f"{len(multi)} test(s) with >1 run, "
-                           f"{len(unstable)} volatile (Jaccard < 0.9):")
+                out.append(
+                    f"trace stability at {snap.commit[:8]}: "
+                    f"{len(multi)} test(s) with >1 run, "
+                    f"{len(unstable)} volatile (Jaccard < 0.9):"
+                )
                 for tid, r, j in unstable[:20]:
                     out.append(f"  {tid}  runs={r} jaccard={j:.3f}")
             else:
-                out.append("trace stability: only single-run data "
-                           "(use `tbs record --repeat 5`)")
+                out.append("trace stability: only single-run data (use `tbs record --repeat 5`)")
     store.close()
     print("\n".join(out))
     return 0
@@ -178,22 +195,26 @@ def _cmd_stats(args: argparse.Namespace) -> int:
 def _resolve_selection(args: argparse.Namespace):
     diff = get_diff(repo=args.repo, base=_base(args.range), head=_head(args.range))
     store = _store(args.repo)
-    sel = run_select(diff, store, repo=args.repo, canary_rate=args.canary_rate,
-                     seed=args.seed)
+    sel = run_select(diff, store, repo=args.repo, canary_rate=args.canary_rate, seed=args.seed)
     store.close()
     return diff, sel
 
 
 def _cmd_select(args: argparse.Namespace) -> int:
-    diff, sel = _resolve_selection(args)
+    _diff, sel = _resolve_selection(args)
     if args.json:
-        print(json.dumps({
-            "full_run": sel.full_run,
-            "snapshot": sel.snapshot_commit,
-            "tests": sel.tests,
-            "canaries": sel.canaries,
-            "notes": sel.notes,
-        }, indent=2))
+        print(
+            json.dumps(
+                {
+                    "full_run": sel.full_run,
+                    "snapshot": sel.snapshot_commit,
+                    "tests": sel.tests,
+                    "canaries": sel.canaries,
+                    "notes": sel.notes,
+                },
+                indent=2,
+            )
+        )
         return 0
     if sel.full_run:
         print("# FULL RUN", "; ".join(sel.notes), file=sys.stderr)
@@ -215,7 +236,7 @@ def _cmd_select(args: argparse.Namespace) -> int:
 
 
 def _cmd_run(args: argparse.Namespace) -> int:
-    diff, sel = _resolve_selection(args)
+    _diff, sel = _resolve_selection(args)
     repo = Path(args.repo).resolve()
     for note in sel.notes:
         print(f"# {note}", file=sys.stderr)
@@ -228,9 +249,11 @@ def _cmd_run(args: argparse.Namespace) -> int:
             print("# no tests selected — nothing to run", file=sys.stderr)
             return 0
         cmd += sel.tests
-        print(f"# running {len(sel.tests)} selected tests "
-              f"({len(sel.canaries)} canaries)", file=sys.stderr)
-    proc = subprocess.run(cmd, cwd=repo)
+        print(
+            f"# running {len(sel.tests)} selected tests ({len(sel.canaries)} canaries)",
+            file=sys.stderr,
+        )
+    proc = subprocess.run(cmd, cwd=repo, check=False)
     return proc.returncode
 
 
@@ -259,16 +282,18 @@ def _cmd_predict(args: argparse.Namespace) -> int:
         print("no snapshot -> full run", file=sys.stderr)
         return 0
     scored = sorted(
-        ((model.predict_proba(extractor.features_for(t)), t)
-         for t in extractor.all_test_ids()),
+        ((model.predict_proba(extractor.features_for(t)), t) for t in extractor.all_test_ids()),
         reverse=True,
     )
     det = set(sel.tests)
     print(f"{'P(fail)':>8}  {'det-sel':>7}  test")
-    for p, t in scored[:args.top]:
+    for p, t in scored[: args.top]:
         print(f"{p:>8.4f}  {'YES' if t in det else '-':>7}  {t}")
-    print(f"\nshadow mode: {len(det)} deterministically selected; "
-          f"model ranks but does not decide (PLAN §4.7)", file=sys.stderr)
+    print(
+        f"\nshadow mode: {len(det)} deterministically selected; "
+        f"model ranks but does not decide (PLAN §4.7)",
+        file=sys.stderr,
+    )
     return 0
 
 
@@ -282,6 +307,7 @@ def _cmd_replay(args: argparse.Namespace) -> int:
 
 def _pytest_args(args: argparse.Namespace) -> list[str] | None:
     import shlex
+
     raw = getattr(args, "pytest_args", None)
     return shlex.split(raw) if raw else None
 
@@ -313,17 +339,32 @@ def main(argv: list[str] | None = None) -> int:
 
     p_rec = sub.add_parser("record", help="run full suite with per-test coverage, store traces")
     add_common(p_rec)
-    p_rec.add_argument("--repeat", type=int, default=1,
-                       help="record N times; traces merge by union, stability tracked")
-    p_rec.add_argument("--python", default=None,
-                       help="python interpreter for the target repo's venv")
-    p_rec.add_argument("--pytest-args", default=None,
-                       help="extra pytest args, e.g. '--pytest-args=\"-n 4\"' for xdist")
-    p_rec.add_argument("--delta", action="store_true",
-                       help="incremental: re-record only tests affected since "
-                            "the last snapshot (nightly full record still required)")
-    p_rec.add_argument("--shard", default=None, metavar="K/N",
-                       help="record only shard K of N (union-merged across runs)")
+    p_rec.add_argument(
+        "--repeat",
+        type=int,
+        default=1,
+        help="record N times; traces merge by union, stability tracked",
+    )
+    p_rec.add_argument(
+        "--python", default=None, help="python interpreter for the target repo's venv"
+    )
+    p_rec.add_argument(
+        "--pytest-args",
+        default=None,
+        help="extra pytest args, e.g. '--pytest-args=\"-n 4\"' for xdist",
+    )
+    p_rec.add_argument(
+        "--delta",
+        action="store_true",
+        help="incremental: re-record only tests affected since "
+        "the last snapshot (nightly full record still required)",
+    )
+    p_rec.add_argument(
+        "--shard",
+        default=None,
+        metavar="K/N",
+        help="record only shard K of N (union-merged across runs)",
+    )
     p_rec.set_defaults(func=_cmd_record)
 
     p_audit = sub.add_parser("audit", help="full run vs selection: measure false skips")
@@ -331,27 +372,31 @@ def main(argv: list[str] | None = None) -> int:
     add_common(p_audit)
     p_audit.add_argument("--canary-rate", type=float, default=0.05)
     p_audit.add_argument("--seed", type=int, default=None)
-    p_audit.add_argument("--python", default=None,
-                         help="python interpreter for the target repo's venv")
-    p_audit.add_argument("--pytest-args", default=None,
-                         help="extra pytest args, e.g. '-n 4' for xdist")
+    p_audit.add_argument(
+        "--python", default=None, help="python interpreter for the target repo's venv"
+    )
+    p_audit.add_argument(
+        "--pytest-args", default=None, help="extra pytest args, e.g. '-n 4' for xdist"
+    )
     p_audit.set_defaults(func=_cmd_audit)
 
     p_train = sub.add_parser("train", help="train failure predictor on audit history")
     add_common(p_train)
     p_train.set_defaults(func=_cmd_train)
 
-    p_pred = sub.add_parser("predict",
-                            help="shadow-mode ML ranking for BASE..HEAD")
-    p_pred.add_argument("range", nargs="?", default="HEAD",
-                        help="git range, e.g. main..feature, or 'main' for worktree")
+    p_pred = sub.add_parser("predict", help="shadow-mode ML ranking for BASE..HEAD")
+    p_pred.add_argument(
+        "range",
+        nargs="?",
+        default="HEAD",
+        help="git range, e.g. main..feature, or 'main' for worktree",
+    )
     add_common(p_pred)
     p_pred.add_argument("--top", type=int, default=15)
     p_pred.add_argument("--seed", type=int, default=42)
     p_pred.set_defaults(func=_cmd_predict)
 
-    p_replay = sub.add_parser("replay",
-                              help="re-run current policy over audited history")
+    p_replay = sub.add_parser("replay", help="re-run current policy over audited history")
     add_common(p_replay)
     p_replay.add_argument("--seed", type=int, default=42)
     p_replay.set_defaults(func=_cmd_replay)
@@ -368,10 +413,17 @@ def main(argv: list[str] | None = None) -> int:
     p_stats.add_argument("--volatility", action="store_true")
     p_stats.set_defaults(func=_cmd_stats)
 
-    p_sel = sub.add_parser("select", help="print tests affected by BASE..HEAD "
-                           "(or just BASE for uncommitted changes; default HEAD)")
-    p_sel.add_argument("range", nargs="?", default="HEAD",
-                       help="git range, e.g. main..feature, or 'main' for worktree")
+    p_sel = sub.add_parser(
+        "select",
+        help="print tests affected by BASE..HEAD "
+        "(or just BASE for uncommitted changes; default HEAD)",
+    )
+    p_sel.add_argument(
+        "range",
+        nargs="?",
+        default="HEAD",
+        help="git range, e.g. main..feature, or 'main' for worktree",
+    )
     add_common(p_sel)
     p_sel.add_argument("--explain", action="store_true", help="show per-test justification")
     p_sel.add_argument("--json", action="store_true")
@@ -380,8 +432,12 @@ def main(argv: list[str] | None = None) -> int:
     p_sel.set_defaults(func=_cmd_select)
 
     p_run = sub.add_parser("run", help="select + run affected tests")
-    p_run.add_argument("range", nargs="?", default="HEAD",
-                       help="git range, e.g. main..feature, or 'main' for worktree")
+    p_run.add_argument(
+        "range",
+        nargs="?",
+        default="HEAD",
+        help="git range, e.g. main..feature, or 'main' for worktree",
+    )
     add_common(p_run)
     p_run.add_argument("--canary-rate", type=float, default=0.05)
     p_run.add_argument("--seed", type=int, default=None)

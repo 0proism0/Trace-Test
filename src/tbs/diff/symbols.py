@@ -22,8 +22,8 @@ _DEF_TYPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
 @dataclass(frozen=True)
 class Symbol:
     qualname: str
-    start: int          # 1-based first line
-    end: int            # 1-based last line (inclusive)
+    start: int  # 1-based first line
+    end: int  # 1-based last line (inclusive)
     ast_hash: str
 
 
@@ -32,7 +32,7 @@ class SemanticChange:
     modified: set[str] = field(default_factory=set)
     added: set[str] = field(default_factory=set)
     deleted: set[str] = field(default_factory=set)
-    moved: set[str] = field(default_factory=set)     # same hash, new location (safe)
+    moved: set[str] = field(default_factory=set)  # same hash, new location (safe)
     parse_error: bool = False
     changed_module_names: set[str] = field(default_factory=set)
     """Top-level names (constants/assignments) whose value changed — used by the
@@ -126,7 +126,7 @@ def line_to_symbol(source: str) -> dict[int, str]:
         return {}
     intervals = sorted(
         (s for q, s in table.items() if q != MODULE_SYMBOL),
-        key=lambda s: (s.start, -(s.end - s.start)),   # outer first, then inner overrides
+        key=lambda s: (s.start, -(s.end - s.start)),  # outer first, then inner overrides
     )
     mapping: dict[int, str] = {}
     for line in range(1, max((s.end for s in table.values()), default=1) + 1):
@@ -162,16 +162,15 @@ def _assignment_names(stmts: list[ast.stmt]) -> dict[str, str]:
             dicts.append(value)
         elif isinstance(value, ast.Call):
             dicts.extend(a for a in value.args if isinstance(a, ast.Dict))
-            dicts.extend(kw.value for kw in value.keywords
-                         if isinstance(kw.value, ast.Dict))
+            dicts.extend(kw.value for kw in value.keywords if isinstance(kw.value, ast.Dict))
         for target in targets:
             if isinstance(target, ast.Name):
                 if dicts:
                     shell_src = type(value).__name__ + (
                         getattr(getattr(value, "func", None), "id", "")
-                        or getattr(getattr(value, "func", None), "attr", ""))
-                    names[target.id] = hashlib.sha256(
-                        shell_src.encode()).hexdigest()[:16]
+                        or getattr(getattr(value, "func", None), "attr", "")
+                    )
+                    names[target.id] = hashlib.sha256(shell_src.encode()).hexdigest()[:16]
                 else:
                     names[target.id] = _hash(value)
         for d in dicts:
@@ -210,8 +209,7 @@ def _changed_names(old_source: str, new_source: str, qualname: str) -> set[str]:
         return set()
     old_names = _assignment_names(old_body)
     new_names = _assignment_names(new_body)
-    return {n for n in set(old_names) | set(new_names)
-            if old_names.get(n) != new_names.get(n)}
+    return {n for n in set(old_names) | set(new_names) if old_names.get(n) != new_names.get(n)}
 
 
 def semantic_diff(old_source: str | None, new_source: str | None) -> SemanticChange:
@@ -237,7 +235,8 @@ def semantic_diff(old_source: str | None, new_source: str | None) -> SemanticCha
     # which top-level constant/variable names changed value?
     if MODULE_SYMBOL in change.modified:
         change.changed_module_names = _changed_names(
-            old_source or "", new_source or "", MODULE_SYMBOL)
+            old_source or "", new_source or "", MODULE_SYMBOL
+        )
         # if non-assignment module code changed (imports etc.) we can't name it:
         # changed_module_names stays possibly-empty and callers stay conservative
 
