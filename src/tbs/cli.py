@@ -15,7 +15,7 @@ from tbs.predict.replay import format_report, replay
 from tbs.predict.train import load_model, train
 from tbs.recorder.delta import record as record_delta
 from tbs.recorder.runner import run_and_record
-from tbs.report.stats import format_risk
+from tbs.report.stats import fisher_exact_greater, format_risk, unseen_probability_bound
 from tbs.select.engine import select as run_select
 from tbs.store.db import SQLiteTraceStore
 
@@ -113,6 +113,28 @@ def _cmd_audit(args: argparse.Namespace) -> int:
     raw_missed = sorted(failures - set(sel.tests)) if not sel.full_run else []
     missed = [m for m in raw_missed if m not in flaky_set and m not in baseline_failures]
     flaky_missed = [m for m in raw_missed if m in flaky_set]
+
+    # 评审 #6：flaky 测试也可能发生真回归。不能一概视为噪声——比较修改
+    # 前后的失败比例，用 Fisher 精确检验判断是否显著升高。证据不足
+    # （例如修改后只运行一次）时保持“未证实”分类，但不计为确定的噪声。
+    base_counts = store.outcome_counts_at(sel.snapshot_commit) if sel.snapshot_commit else {}
+    head_counts = store.outcome_counts_at(record.commit)
+    for m in list(flaky_missed):
+        bf, bp = base_counts.get(m, (0, 0))
+        hf, hp = head_counts.get(m, (0, 0))
+        if hf == 0:
+            continue
+        p = fisher_exact_greater(hf, hp, bf, bp)
+        base_rate = bf / (bf + bp) if (bf + bp) else 0.0
+        head_rate = hf / (hf + hp)
+        if p < 0.05 and head_rate > base_rate:
+            flaky_missed.remove(m)
+            missed.append(m)
+            print(
+                f"  flaky test significantly worse after change "
+                f"(Fisher p={p:.4g}, {base_rate:.0%} -> {head_rate:.0%})",
+                file=sys.stderr,
+            )
     pre_existing = [m for m in raw_missed if m not in flaky_set and m in baseline_failures]
 
     store.put_outcomes(
@@ -121,7 +143,7 @@ def _cmd_audit(args: argparse.Namespace) -> int:
     store.put_audit(
         record.commit, args.range, sel.full_run, len(sel.tests), len(failures), missed, flaky_missed
     )
-    n_audits, total_missed = store.audit_summary()
+    n_audits, n_with_miss, total_missed = store.audit_summary()
     store.close()
 
     print(
@@ -136,7 +158,7 @@ def _cmd_audit(args: argparse.Namespace) -> int:
         print(f"  flaky-fail (excluded): {m}", file=sys.stderr)
     for m in pre_existing:
         print(f"  pre-existing failure (excluded): {m}", file=sys.stderr)
-    print(format_risk(n_audits, total_missed), file=sys.stderr)
+    print(format_risk(n_audits, n_with_miss, total_missed), file=sys.stderr)
     return 1 if missed else 0
 
 
@@ -153,8 +175,8 @@ def _cmd_stats(args: argparse.Namespace) -> int:
     out = []
 
     if args.risk or not any([args.risk, args.flaky, args.volatility]):
-        n, m = store.audit_summary()
-        out.append(format_risk(n, m))
+        n, nm, m = store.audit_summary()
+        out.append(format_risk(n, nm, m))
 
     if args.flaky or not any([args.risk, args.flaky, args.volatility]):
         flaky = store.flaky_tests()
@@ -178,6 +200,7 @@ def _cmd_stats(args: argparse.Namespace) -> int:
             multi = [(t, r, j) for t, r, j in vol if r > 1]
             if multi:
                 unstable = [(t, r, j) for t, r, j in multi if j < 0.9]
+                max_runs = max(r for _, r, _ in multi)
                 out.append(
                     f"trace stability at {snap.commit[:8]}: "
                     f"{len(multi)} test(s) with >1 run, "
@@ -185,6 +208,14 @@ def _cmd_stats(args: argparse.Namespace) -> int:
                 )
                 for tid, r, j in unstable[:20]:
                     out.append(f"  {tid}  runs={r} jaccard={j:.3f}")
+                # 评审 #2：轨迹相同 ≠ 依赖找全。1% 的依赖 10 次不出现的
+                # 概率约 90%；未观测概率上界随运行次数下降（约 3/n）。
+                out.append(
+                    f"  note: Jaccard=1 does NOT prove complete dependencies. "
+                    f"after {max_runs} stable runs, an unseen dependency's "
+                    f"probability bound is <= "
+                    f"{unseen_probability_bound(max_runs):.2%} (95% one-sided)"
+                )
             else:
                 out.append("trace stability: only single-run data (use `tbs record --repeat 5`)")
     store.close()
@@ -195,7 +226,14 @@ def _cmd_stats(args: argparse.Namespace) -> int:
 def _resolve_selection(args: argparse.Namespace):
     diff = get_diff(repo=args.repo, base=_base(args.range), head=_head(args.range))
     store = _store(args.repo)
-    sel = run_select(diff, store, repo=args.repo, canary_rate=args.canary_rate, seed=args.seed)
+    sel = run_select(
+        diff,
+        store,
+        repo=args.repo,
+        canary_rate=args.canary_rate,
+        seed=args.seed,
+        rotate_canaries=getattr(args, "rotate_canaries", False),
+    )
     store.close()
     return diff, sel
 
@@ -429,6 +467,11 @@ def main(argv: list[str] | None = None) -> int:
     p_sel.add_argument("--json", action="store_true")
     p_sel.add_argument("--canary-rate", type=float, default=0.05)
     p_sel.add_argument("--seed", type=int, default=None, help="canary sampling seed (determinism)")
+    p_sel.add_argument(
+        "--rotate-canaries",
+        action="store_true",
+        help="rotate canary seed daily: new exploration samples over time",
+    )
     p_sel.set_defaults(func=_cmd_select)
 
     p_run = sub.add_parser("run", help="select + run affected tests")
@@ -441,6 +484,11 @@ def main(argv: list[str] | None = None) -> int:
     add_common(p_run)
     p_run.add_argument("--canary-rate", type=float, default=0.05)
     p_run.add_argument("--seed", type=int, default=None)
+    p_run.add_argument(
+        "--rotate-canaries",
+        action="store_true",
+        help="rotate canary seed daily: new exploration samples over time",
+    )
     p_run.set_defaults(func=_cmd_run)
 
     args = parser.parse_args(argv)

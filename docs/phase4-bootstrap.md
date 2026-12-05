@@ -25,7 +25,22 @@ an independent safety validation beyond the hand-planted regressions.
 | Training + eval | `predict/train.py` | Walk-forward (time-ordered) evaluation — never random splits; operating curve as the deliverable; refuses to train on < 200 pairs / < 15 positives |
 | CLI | `tbs train`, `tbs predict` | `predict` is explicitly labeled SHADOW |
 
-## Results (fixture, mutation dataset)
+## Results — CORRECTED after the statistics review (#4 leakage, #5 calibration)
+
+**The numbers below are superseded.** The original 100%-recall result was
+largely an artifact of temporal feature leakage (history features included
+the run being predicted). After as_of cutoffs and Platt calibration:
+
+| τ | Selection rate | Recall (leak-free) |
+|---|---|---|
+| 0.2 | 20.7% | 76.9% |
+| 0.1 | 24.8% | 94.2% |
+| 0.01 | 74.5% | 100% |
+
+Calibration: Brier 0.075 → 0.024. Full details:
+[statistics-review-response.md](statistics-review-response.md).
+
+## Original results (fixture, mutation dataset) — WITH LEAKAGE, do not cite
 
 Walk-forward on 2,039 held-out pairs (49 held-out positives):
 

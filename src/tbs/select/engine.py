@@ -153,6 +153,7 @@ def select(
     repo: str,
     canary_rate: float = 0.05,
     seed: int | None = None,
+    rotate_canaries: bool = False,
 ) -> Selection:
     # R4: snapshot resolution
     snapshot = store.nearest_snapshot(repo, diff.base)
@@ -218,9 +219,16 @@ def select(
 
     # ---- R7: canaries ------------------------------------------------------
     # deterministic by default: seed derived from the diff itself, so the
-    # same change always picks the same canaries (reproducible selections)
+    # same change always picks the same canaries (reproducible selections).
+    # 评审 #3：固定种子意味着同一变更重复执行不会增加独立抽查样本。
+    # rotate_canaries=True 时按天轮换种子：同一天内可复现，跨天获得新的
+    # 探索样本。检测概率 P = 1 - C(N-F, K)/C(N, K)（无放回均匀抽样）。
     if seed is None:
         payload = f"{diff.base}|{diff.head}|" + ",".join(sorted(diff.changed_paths))
+        if rotate_canaries:
+            import time
+
+            payload += f"|day:{int(time.time() // 86400)}"
         seed = int.from_bytes(hashlib.sha256(payload.encode()).digest()[:4], "big")
     unselected = sorted(ctx.all_tests - set(selected))
     canaries: list[str] = []

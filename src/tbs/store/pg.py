@@ -268,9 +268,11 @@ class PostgresTraceStore(TraceStore):
             ),
         )
 
-    def audit_summary(self) -> tuple[int, int]:
+    def audit_summary(self) -> tuple[int, int, int]:
         rows = self._exec("SELECT missed_json FROM audit_log WHERE full_run = 0")
-        return len(rows), sum(len(json.loads(r[0])) for r in rows)
+        n_with_miss = sum(1 for r in rows if json.loads(r[0]))
+        total = sum(len(json.loads(r[0])) for r in rows)
+        return len(rows), n_with_miss, total
 
     def failing_tests_at(
         self, commit: str, repo: str | None = None, max_walk: int = 50

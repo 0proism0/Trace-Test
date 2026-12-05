@@ -77,19 +77,30 @@ def diff_features(repo: str, diff: DiffResult) -> DiffFeatures:
 
 
 class FeatureExtractor:
-    def __init__(self, store: SQLiteTraceStore, repo: str, diff: DiffResult):
+    def __init__(
+        self, store: SQLiteTraceStore, repo: str, diff: DiffResult, as_of: float | None = None
+    ):
+        """as_of（评审 #4：不能用未来预测过去）
+
+        只使用 recorded_at < as_of 的历史结果构造特征。训练/回放时必须
+        传入被预测那次审计的时间戳；分母为该时点之前实际观测到的次数，
+        无历史时 hist_fail_rate 退化为 0（平滑的保守默认）。
+        """
         self.repo = repo
         self.diff = diff
         self.df = diff_features(repo, diff)
         self.snapshot = store.nearest_snapshot(repo, diff.base)
-        # per-test history aggregates
+        # per-test history aggregates — 严格时间截断
         self.fail_counts: dict[str, tuple[int, int]] = {}
+        time_filter = "WHERE recorded_at < ?" if as_of is not None else ""
+        params = (as_of,) if as_of is not None else ()
         for tid, total, fails in store.con.execute(
-            "SELECT test_id, COUNT(*), SUM(outcome IN ('failed','error')) "
-            "FROM outcomes GROUP BY test_id"
+            f"SELECT test_id, COUNT(*), SUM(outcome IN ('failed','error')) "
+            f"FROM outcomes {time_filter} GROUP BY test_id",
+            params,
         ):
             self.fail_counts[tid] = (total, fails or 0)
-        self.flaky = {t for t, _, _ in store.flaky_tests()}
+        self.flaky = {t for t, _, _ in store.flaky_tests(as_of=as_of)}
         self.jaccard = (
             {t: j for t, _, j in store.volatility(self.snapshot.commit)} if self.snapshot else {}
         )
@@ -147,16 +158,17 @@ def build_dataset(
     flaky = {t for t, _, _ in store.flaky_tests()}
 
     audits = store.con.execute(
-        "SELECT commit_hash, range_desc FROM audit_log ORDER BY recorded_at"
+        "SELECT commit_hash, range_desc, recorded_at FROM audit_log ORDER BY recorded_at"
     ).fetchall()
-    for commit, range_desc in audits:
+    for commit, range_desc, audited_at in audits:
         base = range_desc.split("..")[0]
         head = range_desc.split("..")[-1] or "HEAD"
         try:
             diff = get_diff(repo, base, head)
         except subprocess.CalledProcessError:
             continue  # range references a since-deleted branch
-        extractor = FeatureExtractor(store, repo, diff)
+        # 以审计发生时刻为时间截点，防止该次运行自身的结果进入特征
+        extractor = FeatureExtractor(store, repo, diff, as_of=audited_at)
         if extractor.snapshot is None:
             continue
         outcomes: dict[str, str] = {}

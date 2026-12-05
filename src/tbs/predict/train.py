@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from tbs.predict.features import FEATURE_NAMES, build_dataset
-from tbs.predict.model import LogisticModel
+from tbs.predict.model import LogisticModel, brier_score, platt_fit
 from tbs.store.db import SQLiteTraceStore
 
 MIN_EXAMPLES = 200
@@ -106,8 +106,24 @@ def train(store: SQLiteTraceStore, repo: str, model_path: Path) -> str:
         "ONLY (PLAN §4.7) — it ranks, it does not decide."
     )
 
-    model = LogisticModel(len(FEATURE_NAMES), FEATURE_NAMES)
-    model.fit(X, y)
+    # 评审 #5：用时间有序的最后 20% 数据做 Platt 概率校准（该部分不参与
+    # 基模型训练），使加权输出可解释为概率。校准前后用 Brier 分数对比。
+    split = max(1, int(len(X) * 0.8))
+    base = LogisticModel(len(FEATURE_NAMES), FEATURE_NAMES)
+    base.fit(X[:split], y[:split])
+    cal_X, cal_y = X[split:], y[split:]
+    raw = [base.predict_proba(x) for x in cal_X]
+    base.calibration = platt_fit(raw, cal_y)
+    calibrated = [base.predict_proba(x) for x in cal_X]
+    lines.append(
+        f"calibration (Platt, last 20% time-ordered): "
+        f"Brier raw={brier_score(raw, cal_y):.4f} -> "
+        f"calibrated={brier_score(calibrated, cal_y):.4f}; "
+        f"mean P(fail) raw={sum(raw) / max(len(raw), 1):.4f} -> "
+        f"{sum(calibrated) / max(len(calibrated), 1):.4f} "
+        f"(observed {sum(cal_y) / max(len(cal_y), 1):.4f})"
+    )
+    model = base
     model_path.parent.mkdir(parents=True, exist_ok=True)
     model_path.write_text(model.to_json())
     lines.append(f"model saved to {model_path} ({len(X)} examples). Top coefficients:")

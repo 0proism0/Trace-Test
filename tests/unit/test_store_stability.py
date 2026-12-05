@@ -115,5 +115,15 @@ def test_audit_summary_excludes_flaky_and_full_runs(store):
     store.put_audit("c1", "a..b", False, 10, 2, ["real-miss"], ["flaky-fail"])
     store.put_audit("c2", "a..b", False, 10, 1, [], ["flaky-fail"])
     store.put_audit("c3", "a..b", True, 47, 1, [], [])  # full run: not counted
-    n, missed = store.audit_summary()
-    assert n == 2 and missed == 1
+    n, n_with_miss, total = store.audit_summary()
+    assert n == 2 and n_with_miss == 1 and total == 1
+
+
+def test_audit_summary_counts_audits_with_misses_not_tests(store):
+    """评审 #1：0/3/0/2/0 个遗漏 => 5 次中 2 次发生遗漏，不是 5 次失败。"""
+    for i, missed in enumerate([[], ["a", "b", "c"], [], ["d", "e"], []]):
+        store.put_audit(f"c{i}", "a..b", False, 10, 3, missed)
+    n, n_with_miss, total = store.audit_summary()
+    assert n == 5
+    assert n_with_miss == 2
+    assert total == 5

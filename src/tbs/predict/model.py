@@ -17,6 +17,9 @@ class LogisticModel:
         self.feature_names = feature_names or [f"f{i}" for i in range(n_features)]
         self.trained_at: float = 0.0
         self.n_examples: int = 0
+        # Platt 校准参数（评审 #5）：加权逻辑回归的输出不是原始概率。
+        # q_cal = sigmoid(a * logit(q_raw) + b)，在校准集上拟合。
+        self.calibration: tuple[float, float] | None = None
 
     # ---- standardization ----
     def _fit_scaler(self, X: list[list[float]]) -> None:
@@ -78,7 +81,12 @@ class LogisticModel:
         return 1.0 / (1.0 + math.exp(-z))
 
     def predict_proba(self, x: list[float]) -> float:
-        return self._sigmoid(self._scale(x))
+        raw = self._sigmoid(self._scale(x))
+        if self.calibration is None:
+            return raw
+        a, b = self.calibration
+        z = math.log(min(max(raw, 1e-9), 1 - 1e-9) / (1 - min(max(raw, 1e-9), 1 - 1e-9)))
+        return 1.0 / (1.0 + math.exp(-(a * z + b)))
 
     # ---- persistence ----
     def to_json(self) -> str:
@@ -91,6 +99,7 @@ class LogisticModel:
                 "feature_names": self.feature_names,
                 "trained_at": self.trained_at,
                 "n_examples": self.n_examples,
+                "calibration": self.calibration,
             }
         )
 
@@ -102,8 +111,44 @@ class LogisticModel:
         m.means, m.stds = d["means"], d["stds"]
         m.trained_at = d["trained_at"]
         m.n_examples = d["n_examples"]
+        m.calibration = tuple(d["calibration"]) if d.get("calibration") else None
         return m
 
     def explain(self) -> list[tuple[str, float]]:
         """Coefficients sorted by |weight| — readable reasons for trust."""
         return sorted(zip(self.feature_names, self.weights), key=lambda t: -abs(t[1]))
+
+
+def platt_fit(
+    raw_scores: list[float], labels: list[int], epochs: int = 400, lr: float = 0.05
+) -> tuple[float, float]:
+    """Platt scaling: fit sigmoid(a*logit(q)+b) on held-out (scores, labels).
+
+    评审 #5：正样本权重 w 会改变概率含义（理想模型下 q = wp/(wp+1-p)）。
+    只有在无泄漏、代表实际分布的校准集上拟合后，输出才可作为风险概率。
+    """
+    a, b = 1.0, 0.0
+    n = len(raw_scores)
+    if n == 0 or sum(labels) == 0 or sum(labels) == n:
+        return a, b
+    zs = [
+        math.log(min(max(q, 1e-9), 1 - 1e-9) / (1 - min(max(q, 1e-9), 1 - 1e-9)))
+        for q in raw_scores
+    ]
+    for _ in range(epochs):
+        ga = gb = 0.0
+        for z, y in zip(zs, labels):
+            p = 1.0 / (1.0 + math.exp(-(a * z + b)))
+            err = p - y
+            ga += err * z
+            gb += err
+        a -= lr * ga / n
+        b -= lr * gb / n
+    return a, b
+
+
+def brier_score(probs: list[float], labels: list[int]) -> float:
+    """概率质量指标：均方概率误差，越小越好。"""
+    if not probs:
+        return 0.0
+    return sum((p - y) ** 2 for p, y in zip(probs, labels)) / len(probs)

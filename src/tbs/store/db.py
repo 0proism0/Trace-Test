@@ -95,6 +95,7 @@ class SQLiteTraceStore(TraceStore):
             # stability first: it must see THIS run's raw symbol sets
             # (_union_records mutates the record in place)
             self._update_stability(record)
+            self._store_raw_runs(record)
         if existing is not None:
             record = _union_records(existing, record)
         with self.con:
@@ -128,6 +129,19 @@ class SQLiteTraceStore(TraceStore):
                     (record.commit, t.test_id, t.outcome, t.duration_ms, time.time())
                     for t in record.tests.values()
                 ],
+            )
+
+    def _store_raw_runs(self, record: TraceRecord) -> None:
+        """保存每次运行的原始轨迹（评审 #2）。run_id 从既有记录数推断。"""
+        for t in record.tests.values():
+            symset = {(f, s) for f, syms in t.symbols.items() for s in syms}
+            run_id = self.con.execute(
+                "SELECT COUNT(*) FROM trace_runs WHERE commit_hash = ? AND test_id = ?",
+                (record.commit, t.test_id),
+            ).fetchone()[0]
+            self.con.execute(
+                "INSERT INTO trace_runs VALUES (?, ?, ?, ?)",
+                (record.commit, t.test_id, run_id, _pack(symset)),
             )
 
     def _update_stability(self, record: TraceRecord) -> None:
@@ -268,19 +282,33 @@ class SQLiteTraceStore(TraceStore):
         cols = {r[1] for r in self.con.execute("PRAGMA table_info(test_stability)")}
         return "union_json" in cols
 
-    def flaky_tests(self, commit: str | None = None) -> list[tuple[str, int, int]]:
+    def flaky_tests(
+        self, commit: str | None = None, as_of: float | None = None
+    ) -> list[tuple[str, int, int]]:
         """(test_id, passes, failures) for tests with BOTH pass and fail
         outcomes at the same commit — DeFlaker-style: same code, different
-        result = flaky."""
-        q = """
+        result = flaky.
+
+        as_of（评审 #4）：只统计 recorded_at < as_of 的结果，防止在训练
+        特征中泄漏“未来”信息（例如被预测那次运行自己的结果）。
+        """
+        where: list[str] = []
+        params: list = []
+        if commit:
+            where.append("commit_hash = ?")
+            params.append(commit)
+        if as_of is not None:
+            where.append("recorded_at < ?")
+            params.append(as_of)
+        q = f"""
             SELECT test_id,
                    SUM(outcome = 'passed') AS p,
                    SUM(outcome IN ('failed','error')) AS f
-            FROM outcomes {where}
+            FROM outcomes {"WHERE " + " AND ".join(where) if where else ""}
             GROUP BY commit_hash, test_id
             HAVING p > 0 AND f > 0
-        """.format(where="WHERE commit_hash = ?" if commit else "")
-        rows = self.con.execute(q, (commit,) if commit else ()).fetchall()
+        """
+        rows = self.con.execute(q, params).fetchall()
         agg: dict[str, list[int]] = {}
         for tid, p, f in rows:
             a = agg.setdefault(tid, [0, 0])
@@ -345,13 +373,34 @@ class SQLiteTraceStore(TraceStore):
                 ),
             )
 
-    def audit_summary(self) -> tuple[int, int]:
-        """(number of audits, total missed tests)."""
-        row = self.con.execute(
-            "SELECT COUNT(*), COALESCE(SUM(json_array_length(missed_json)), 0) "
-            "FROM audit_log WHERE full_run = 0"
-        ).fetchone()
-        return row[0], row[1]
+    def audit_summary(self) -> tuple[int, int, int]:
+        """(n_audits, n_audits_with_misses, total_missed_tests).
+
+        统计口径修正（评审 #1）：二项模型的事件是“一次审计发生遗漏”，
+        不是“遗漏的测试总数”。5 次审计分别遗漏 0/3/0/2/0 个测试，
+        应记作 5 次中 2 次发生遗漏，而不是 5 次中 5 次失败。
+        遗漏测试总数单独保留，供报告使用。
+        """
+        rows = self.con.execute("SELECT missed_json FROM audit_log WHERE full_run = 0").fetchall()
+        n_audits = len(rows)
+        n_with_miss = sum(1 for (m,) in rows if json.loads(m))
+        total_missed = sum(len(json.loads(m)) for (m,) in rows)
+        return n_audits, n_with_miss, total_missed
+
+    def outcome_counts_at(self, commit: str) -> dict[str, tuple[int, int]]:
+        """Per-test (fail_count, pass_count) at a commit — for Fisher tests
+        comparing failure proportions before/after a change (评审 #6)."""
+        rows = self.con.execute(
+            "SELECT test_id, outcome FROM outcomes WHERE commit_hash = ?", (commit,)
+        ).fetchall()
+        counts: dict[str, list[int]] = {}
+        for tid, outcome in rows:
+            c = counts.setdefault(tid, [0, 0])
+            if outcome in ("failed", "error"):
+                c[0] += 1
+            elif outcome == "passed":
+                c[1] += 1
+        return {tid: (f, p) for tid, (f, p) in counts.items()}
 
     def prune_snapshots(self, keep: int = 10) -> int:
         """Delete all but the newest `keep` snapshots (and their traces/index

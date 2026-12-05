@@ -47,6 +47,16 @@ CREATE TABLE IF NOT EXISTS index_cache (
     payload     TEXT NOT NULL           -- JSON-serialized StaticIndex
 );
 
+-- 逐次运行轨迹（评审 #2）：Jaccard 只看并集/交集，无法回答“是否还有
+-- 未观测到的轨迹”。保存每次运行的符号集合（压缩），供随机集合研究。
+CREATE TABLE IF NOT EXISTS trace_runs (
+    commit_hash TEXT NOT NULL,
+    test_id     TEXT NOT NULL,
+    run_id      INTEGER NOT NULL,
+    symbols     BLOB NOT NULL,
+    PRIMARY KEY (commit_hash, test_id, run_id)
+);
+
 -- v3 (Phase 3): audit results — the false-skip measurement instrument.
 CREATE TABLE IF NOT EXISTS audit_log (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,

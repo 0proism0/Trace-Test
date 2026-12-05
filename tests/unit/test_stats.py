@@ -35,5 +35,11 @@ def test_format_risk_no_audits():
 
 
 def test_format_risk_with_data():
-    s = format_risk(15, 0)
-    assert "0 false skip" in s and "15 audit" in s
+    s = format_risk(15, 0, 0)
+    assert "0/15 audits had false skips" in s
+
+
+def test_format_risk_uses_audit_events_not_test_counts():
+    # 2/5 audits with misses, 5 tests missed in total
+    s = format_risk(5, 2, 5)
+    assert "2/5" in s and "5 missed tests" in s
