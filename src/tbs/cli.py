@@ -200,7 +200,6 @@ def _cmd_stats(args: argparse.Namespace) -> int:
             multi = [(t, r, j) for t, r, j in vol if r > 1]
             if multi:
                 unstable = [(t, r, j) for t, r, j in multi if j < 0.9]
-                max_runs = max(r for _, r, _ in multi)
                 out.append(
                     f"trace stability at {snap.commit[:8]}: "
                     f"{len(multi)} test(s) with >1 run, "
@@ -211,11 +210,16 @@ def _cmd_stats(args: argparse.Namespace) -> int:
                 # 评审 #2：轨迹相同 ≠ 依赖找全。1% 的依赖 10 次不出现的
                 # 概率约 90%；未观测概率上界随运行次数下降（约 3/n）。
                 out.append(
-                    f"  note: Jaccard=1 does NOT prove complete dependencies. "
-                    f"after {max_runs} stable runs, an unseen dependency's "
-                    f"probability bound is <= "
-                    f"{unseen_probability_bound(max_runs):.2%} (95% one-sided)"
+                    "  note: Jaccard=1 does NOT prove complete dependencies."
                 )
+                for tid, runs, jaccard in vol:
+                    bound = unseen_probability_bound(runs)
+                    out.append(
+                        f"  {tid}: runs={runs}, "
+                        f"Jaccard={jaccard:.3f}, "
+                        f"fixed unseen dependency upper bound="
+                        f"{bound:.2%} (95% one-sided, assuming IID runs)"
+                    )
             else:
                 out.append("trace stability: only single-run data (use `tbs record --repeat 5`)")
     store.close()
