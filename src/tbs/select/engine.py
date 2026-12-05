@@ -147,6 +147,7 @@ class _Ctx:
         return out
 
 
+
 def select(
     diff: DiffResult,
     store: SQLiteTraceStore,
@@ -154,9 +155,18 @@ def select(
     canary_rate: float = 0.05,
     seed: int | None = None,
     rotate_canaries: bool = False,
+    as_of: float | None = None,
 ) -> Selection:
     # R4: snapshot resolution
     snapshot = store.nearest_snapshot(repo, diff.base)
+
+    if (
+        as_of is not None
+        and snapshot is not None
+        and snapshot.recorded_at >= as_of
+    ):
+        snapshot = None
+
     if snapshot is None:
         return Selection(
             [],
@@ -228,7 +238,10 @@ def select(
         if rotate_canaries:
             import time
 
-            payload += f"|day:{int(time.time() // 86400)}"
+            reference_time = (
+                as_of if as_of is not None else time.time()
+            )
+            payload += f"|day:{int(reference_time // 86400)}"
         seed = int.from_bytes(hashlib.sha256(payload.encode()).digest()[:4], "big")
     unselected = sorted(ctx.all_tests - set(selected))
     canaries: list[str] = []
