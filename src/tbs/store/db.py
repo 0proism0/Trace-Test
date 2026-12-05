@@ -340,20 +340,29 @@ class SQLiteTraceStore(TraceStore):
         return sorted(out, key=lambda x: x[2])
 
     def failing_tests_at(
-        self, commit: str, repo: str | None = None, max_walk: int = 50
+        self, commit: str, repo: str | None = None, max_walk: int = 50,
+        as_of: float | None = None,
     ) -> set[str]:
         """Tests whose latest recorded outcome at `commit` (or its nearest
-        snapshotted ancestor) was failed/error — the pre-existing failures."""
+        snapshotted ancestor) was failed/error — the pre-existing failures.
+        as_of: 只统计 recorded_at < as_of 的结果（时间截断，防泄漏）。"""
         target = commit
         if repo is not None:
             snap = self.nearest_snapshot(repo, commit, max_walk)
             if snap is None:
                 return set()
             target = snap.commit
-        rows = self.con.execute(
-            "SELECT test_id, outcome FROM outcomes WHERE commit_hash = ? ORDER BY recorded_at",
-            (target,),
-        ).fetchall()
+        if as_of is not None:
+            rows = self.con.execute(
+                "SELECT test_id, outcome FROM outcomes "
+                "WHERE commit_hash = ? AND recorded_at < ? ORDER BY recorded_at",
+                (target, as_of),
+            ).fetchall()
+        else:
+            rows = self.con.execute(
+                "SELECT test_id, outcome FROM outcomes WHERE commit_hash = ? ORDER BY recorded_at",
+                (target,),
+            ).fetchall()
         latest: dict[str, str] = {}
         for tid, outcome in rows:
             latest[tid] = outcome
