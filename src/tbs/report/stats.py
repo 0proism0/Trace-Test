@@ -116,3 +116,49 @@ def fisher_exact_greater(head_fail: int, head_pass: int, base_fail: int, base_pa
             continue
         p_value += math.exp(log_comb(k, x) + log_comb(n - k, n1 - x) - denom)
     return min(1.0, p_value)
+
+
+def canary_detection_probability(
+    n: int, f: int, k: int
+) -> float:
+    """Probability of detecting at least one failing test."""
+    import math
+
+    if n < 0 or not 0 <= f <= n or not 0 <= k <= n:
+        raise ValueError("Invalid sampling parameters")
+
+    if f == 0 or k == 0:
+        return 0.0
+
+    if k > n - f:
+        return 1.0
+
+    return 1.0 - math.comb(n - f, k) / math.comb(n, k)
+
+
+def minimum_canary_count(
+    n: int, f: int, target: float = 0.95
+) -> int:
+    """Minimum sample size for a target detection probability."""
+
+    if n < 0 or not 0 <= f <= n:
+        raise ValueError("Invalid sampling parameters")
+
+    if not 0 < target <= 1:
+        raise ValueError("Invalid target probability")
+
+    if f == 0:
+        raise ValueError("No failing tests to detect")
+
+    lo, hi = 0, n
+
+    while lo < hi:
+        mid = (lo + hi) // 2
+
+        if canary_detection_probability(n, f, mid) >= target:
+            hi = mid
+        else:
+            lo = mid + 1
+
+    return lo
+
