@@ -47,7 +47,9 @@ class TraceStore(ABC):
     def get_snapshot(self, commit: str) -> TraceRecord | None: ...
 
     @abstractmethod
-    def nearest_snapshot(self, repo: str, commit: str, max_walk: int = 50) -> TraceRecord | None:
+    def nearest_snapshot(
+        self, repo: str, commit: str, max_walk: int = 50, as_of: float | None = None
+    ) -> TraceRecord | None:
         """Most recent snapshot at `commit` or a first-parent ancestor."""
 
     @abstractmethod
@@ -75,6 +77,11 @@ class SQLiteTraceStore(TraceStore):
             if "audit_id" not in ocols:
                 self.con.execute("ALTER TABLE outcomes ADD COLUMN audit_id INTEGER")
             acols = {r[1] for r in self.con.execute("PRAGMA table_info(audit_log)")}
+            if "status" not in acols:
+                # 旧数据视为已定稿；新审计 pending -> finalized
+                self.con.execute(
+                    "ALTER TABLE audit_log ADD COLUMN status TEXT NOT NULL DEFAULT 'finalized'"
+                )
             for col, decl in (
                 ("base_commit", "TEXT"),
                 ("head_commit", "TEXT"),
@@ -182,6 +189,12 @@ class SQLiteTraceStore(TraceStore):
                 "INSERT INTO dep_index VALUES (?, ?, ?)",
                 [(record.commit, d, _pack_strs(tids)) for d, tids in by_dep.items()],
             )
+            # 测试全集（含零覆盖测试）
+            self.con.execute("DELETE FROM test_universe WHERE commit_hash = ?", (record.commit,))
+            self.con.executemany(
+                "INSERT INTO test_universe VALUES (?, ?)",
+                [(record.commit, tid) for tid in record.tests],
+            )
             # outcomes are append-only history (one row per run) — never merged
             self.con.executemany(
                 "INSERT INTO outcomes (commit_hash, test_id, outcome, duration_ms, "
@@ -270,7 +283,9 @@ class SQLiteTraceStore(TraceStore):
             return TraceRecord.from_json(zlib.decompress(raw).decode())
         return TraceRecord.from_json(raw)  # legacy plain-text JSON
 
-    def nearest_snapshot(self, repo: str, commit: str, max_walk: int = 50) -> TraceRecord | None:
+    def nearest_snapshot(
+        self, repo: str, commit: str, max_walk: int = 50, as_of: float | None = None
+    ) -> TraceRecord | None:
         """Walk first-parent history from `commit` until a snapshot exists.
 
         Scale note: fetch the set of snapshotted hashes ONCE (cheap) instead
@@ -295,16 +310,30 @@ class SQLiteTraceStore(TraceStore):
             )
         except subprocess.CalledProcessError:
             return None
-        have = {r[0] for r in self.con.execute("SELECT commit_hash FROM snapshots")}
+        if as_of is not None:
+            have = {
+                r[0]
+                for r in self.con.execute(
+                    "SELECT commit_hash FROM snapshots WHERE recorded_at < ?", (as_of,)
+                )
+            }
+        else:
+            have = {r[0] for r in self.con.execute("SELECT commit_hash FROM snapshots")}
         for ancestor in out.stdout.split():
             if ancestor in have:
                 return self.get_snapshot(ancestor)  # parse exactly one record
         return None
 
     def nearest_snapshot_meta(
-        self, repo: str, commit: str, max_walk: int = 50
+        self,
+        repo: str,
+        commit: str,
+        max_walk: int = 50,
+        as_of: float | None = None,
     ) -> tuple[str, str] | None:
-        """(commit, env_fingerprint)，不加载 record_json（lazy 选择用）。"""
+        """(commit, env_fingerprint)，不加载 record_json（lazy 选择用）。
+        as_of（评审 #3：lazy 也要有 eager 的时间检查）：仅接受
+        recorded_at < as_of 的快照。"""
         try:
             out = subprocess.run(
                 [
@@ -322,7 +351,15 @@ class SQLiteTraceStore(TraceStore):
             )
         except subprocess.CalledProcessError:
             return None
-        have = {r[0] for r in self.con.execute("SELECT commit_hash FROM snapshots")}
+        if as_of is not None:
+            have = {
+                r[0]
+                for r in self.con.execute(
+                    "SELECT commit_hash FROM snapshots WHERE recorded_at < ?", (as_of,)
+                )
+            }
+        else:
+            have = {r[0] for r in self.con.execute("SELECT commit_hash FROM snapshots")}
         for ancestor in out.stdout.split():
             if ancestor in have:
                 row = self.con.execute(
@@ -370,9 +407,16 @@ class SQLiteTraceStore(TraceStore):
         return {r[0] for r in rows}
 
     def canary_coverage(self, commit: str) -> tuple[int, int]:
-        """(累计被抽查过的测试数, 当前快照测试总数) — 探索覆盖率分子/分母。"""
-        ever = self.con.execute("SELECT COUNT(DISTINCT test_id) FROM canary_log").fetchone()[0]
-        return ever, len(self.all_tests(commit))
+        """(累计抽查数 ∩ 当前全集, 当前全集大小)。
+        评审 #4：分子必须是当前全集中的测试，删除/无关测试不计入，
+        否则覆盖率可超过 100%。"""
+        universe = self.all_tests(commit)
+        if not universe:
+            return 0, 0
+        ever = {
+            r[0] for r in self.con.execute("SELECT DISTINCT test_id FROM canary_log").fetchall()
+        }
+        return len(ever & universe), len(universe)
 
     # ---- 不可变审计身份 ----
     def create_audit(
@@ -390,7 +434,8 @@ class SQLiteTraceStore(TraceStore):
                 "INSERT INTO audit_log (commit_hash, range_desc, full_run, "
                 "selected_count, failure_count, missed_json, recorded_at, "
                 "prediction_time, base_commit, head_commit, policy_version, "
-                "worktree_patch) VALUES (?, ?, 0, 0, 0, '[]', ?, ?, ?, ?, ?, ?)",
+                "worktree_patch, status) "
+                "VALUES (?, ?, 0, 0, 0, '[]', ?, ?, ?, ?, ?, ?, 'pending')",
                 (
                     commit,
                     range_desc,
@@ -417,15 +462,19 @@ class SQLiteTraceStore(TraceStore):
     ) -> None:
         with self.con:
             self.con.execute(
+                # 评审 #1：定稿时更新 recorded_at（当前运行结果已在此之前
+                # 写入），否则标签窗口上界停留在 create 时刻，outcomes 全被
+                # 排除；同时 status pending -> finalized。
                 "UPDATE audit_log SET full_run = ?, selected_count = ?, "
-                "failure_count = ?, missed_json = ?, flaky_missed_json = ? "
-                "WHERE id = ?",
+                "failure_count = ?, missed_json = ?, flaky_missed_json = ?, "
+                "status = 'finalized', recorded_at = ? WHERE id = ?",
                 (
                     int(full_run),
                     selected_count,
                     failure_count,
                     json.dumps(sorted(missed)),
                     json.dumps(sorted(flaky_missed or [])),
+                    time.time(),
                     audit_id,
                 ),
             )
@@ -476,12 +525,20 @@ class SQLiteTraceStore(TraceStore):
         return set(files) - covered
 
     def all_tests(self, commit: str) -> set[str]:
+        """测试全集 = trace_files ∪ test_universe（含零覆盖测试；
+        评审 #3：lazy 路径不能丢掉从未产生轨迹的测试）。"""
         rows = self.con.execute(
             "SELECT test_ids FROM trace_files WHERE commit_hash = ?", (commit,)
         ).fetchall()
         out: set[str] = set()
         for (blob,) in rows:
             out |= _unpack_strs(blob)
+        out |= {
+            r[0]
+            for r in self.con.execute(
+                "SELECT test_id FROM test_universe WHERE commit_hash = ?", (commit,)
+            )
+        }
         return out
 
     # ---- Phase 3: flakiness, stability, audit ----
@@ -599,6 +656,8 @@ class SQLiteTraceStore(TraceStore):
             )
 
     def audit_summary(self) -> tuple[int, int, int]:
+        """只统计已定稿的审计：pending（崩溃/中途退出）的审计不得计入
+        分母——否则崩溃的审计被当作零遗漏审计，人为压低风险上界。"""
         """(n_audits, n_audits_with_misses, total_missed_tests).
 
         统计口径修正（评审 #1）：二项模型的事件是“一次审计发生遗漏”，
@@ -606,7 +665,9 @@ class SQLiteTraceStore(TraceStore):
         应记作 5 次中 2 次发生遗漏，而不是 5 次中 5 次失败。
         遗漏测试总数单独保留，供报告使用。
         """
-        rows = self.con.execute("SELECT missed_json FROM audit_log WHERE full_run = 0").fetchall()
+        rows = self.con.execute(
+            "SELECT missed_json FROM audit_log WHERE full_run = 0 AND status = 'finalized'"
+        ).fetchall()
         n_audits = len(rows)
         n_with_miss = sum(1 for (m,) in rows if json.loads(m))
         total_missed = sum(len(json.loads(m)) for (m,) in rows)
@@ -649,10 +710,18 @@ class SQLiteTraceStore(TraceStore):
             return 0
         with self.con:
             for c in doomed:
-                self.con.execute("DELETE FROM snapshots WHERE commit_hash = ?", (c,))
-                self.con.execute("DELETE FROM trace_files WHERE commit_hash = ?", (c,))
-                self.con.execute("DELETE FROM test_stability WHERE commit_hash = ?", (c,))
-                self.con.execute("DELETE FROM index_cache WHERE commit_hash = ?", (c,))
+                for table in (
+                    "snapshots",
+                    "snapshot_versions",
+                    "trace_files",
+                    "test_stability",
+                    "index_cache",
+                    "symbol_index",
+                    "dep_index",
+                    "test_universe",
+                    "trace_runs",
+                ):
+                    self.con.execute(f"DELETE FROM {table} WHERE commit_hash = ?", (c,))
         return len(doomed)
 
     def get_cached_index(self, commit: str) -> dict | None:

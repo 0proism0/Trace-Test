@@ -292,7 +292,10 @@ def _resolve_selection(args: argparse.Namespace):
         canary_rate=args.canary_rate,
         seed=args.seed,
         rotate_canaries=getattr(args, "rotate_canaries", False),
+        recent_canaries=store.recent_canaries(),  # 久未抽查优先（评审 #4）
+        lazy=getattr(args, "lazy", False),  # CLI --lazy 转发（评审 #3）
     )
+    store.log_canaries(diff.head, sel.canaries)  # 跨轮探索历史
     store.close()
     return diff, sel
 

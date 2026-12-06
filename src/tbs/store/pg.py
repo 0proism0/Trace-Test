@@ -124,7 +124,9 @@ class PostgresTraceStore(TraceStore):
         rows = self._exec("SELECT record_json FROM snapshots WHERE commit_hash = ?", (commit,))
         return TraceRecord.from_json(zlib.decompress(bytes(rows[0][0])).decode()) if rows else None
 
-    def nearest_snapshot(self, repo: str, commit: str, max_walk: int = 50) -> TraceRecord | None:
+    def nearest_snapshot(
+        self, repo: str, commit: str, max_walk: int = 50, as_of: float | None = None
+    ) -> TraceRecord | None:
         try:
             out = subprocess.run(
                 [
@@ -142,7 +144,15 @@ class PostgresTraceStore(TraceStore):
             )
         except subprocess.CalledProcessError:
             return None
-        have = {r[0] for r in self._exec("SELECT commit_hash FROM snapshots")}
+        if as_of is not None:
+            have = {
+                r[0]
+                for r in self._exec(
+                    "SELECT commit_hash FROM snapshots WHERE recorded_at < ?", (as_of,)
+                )
+            }
+        else:
+            have = {r[0] for r in self._exec("SELECT commit_hash FROM snapshots")}
         for ancestor in out.stdout.split():
             if ancestor in have:
                 return self.get_snapshot(ancestor)
@@ -307,8 +317,9 @@ class PostgresTraceStore(TraceStore):
     ) -> set[str]:
         """Return failures known before the specified cutoff."""
         target = commit
-        if repo is not None and as_of is None:
-            snap = self.nearest_snapshot(repo, commit, max_walk)
+        # 评审：as_of 与符号解析正交——传 as_of 时也必须解析 base
+        if repo is not None:
+            snap = self.nearest_snapshot(repo, commit, max_walk, as_of=as_of)
             if snap is None:
                 return set()
             target = snap.commit

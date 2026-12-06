@@ -85,6 +85,13 @@ CREATE TABLE IF NOT EXISTS snapshot_versions (
     record_json     BLOB NOT NULL
 );
 
+-- 测试全集（含零覆盖测试；lazy 选择的全集来源）
+CREATE TABLE IF NOT EXISTS test_universe (
+    commit_hash TEXT NOT NULL,
+    test_id     TEXT NOT NULL,
+    PRIMARY KEY (commit_hash, test_id)
+);
+
 -- 持久符号级倒排索引（lazy 选择原型：(file,symbol) -> 压缩测试集合）
 CREATE TABLE IF NOT EXISTS symbol_index (
     commit_hash TEXT NOT NULL,

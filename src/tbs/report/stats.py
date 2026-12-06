@@ -97,12 +97,16 @@ def canary_detection_probability(n_skipped: int, n_failures: int, k: int) -> flo
     用 log-gamma/超几何实现，避免大整数组合数溢出（评审性能 #3）。
     用于评审 #3：固定 5% 不是安全保证，应按目标检测概率反解 K。
     """
+    if k <= 0:
+        return 0.0  # 不抽就永远检不出（边界顺序关键）
     if n_failures <= 0:
         return 0.0
+    if n_failures >= n_skipped:
+        return 1.0  # 全部都会失败：任何 K>=1 必检出（评审：此前 log(0) 崩溃）
     if k >= n_skipped:
         return 1.0
-    if k <= 0 or n_failures > n_skipped:
-        return 0.0 if k <= 0 else 1.0
+    if k > n_skipped - n_failures:
+        return 1.0  # 抽得比“不失败数”还多，必含失败
     try:
         from scipy.stats import hypergeom
 
@@ -146,10 +150,13 @@ def recall_lower_bound(caught: int, total_positives: int, alpha: float = 0.05) -
 
         return float(betaincinv(caught, total_positives - caught + 1, alpha))
     except ImportError:
-        # Wilson score lower bound
+        # Wilson score lower bound；z 随 alpha 变化（评审：此前硬编码 95%，
+        # 非默认 alpha 被忽略）
+        from statistics import NormalDist
+
         n = total_positives
         p = caught / n
-        z = 1.6448536269514722  # 95% one-sided
+        z = NormalDist().inv_cdf(1 - alpha)
         denom = 1 + z * z / n
         center = (p + z * z / (2 * n)) / denom
         margin = (z / denom) * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n))

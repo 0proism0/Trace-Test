@@ -100,8 +100,13 @@ def test_canary_history_and_coverage(store):
     store.log_canaries("c1", ["t_a", "t_b"])
     store.log_canaries("c1", ["t_a"])  # 重复抽查只算一次覆盖
     assert store.recent_canaries() == {"t_a", "t_b"}
+    # 新语义（评审 #4）：不存在的全集 -> (0,0)，已删除测试不计入分子
     ever, total = store.canary_coverage("nonexistent")
-    assert ever >= 2 and total == 0
+    assert ever == 0 and total == 0
+    # 有全集时：抽查过的现存测试才被计入
+    snap = store.nearest_snapshot(str(FIXTURE), "main")
+    ever2, total2 = store.canary_coverage(snap.commit)
+    assert ever2 == 0 and total2 > 0  # t_a/t_b 不在该快照全集内
 
 
 def test_holm_correction():
