@@ -165,7 +165,8 @@ def build_dataset(
     # 评审 #4（身份）：按唯一 audit id 分组，而不是 range 字符串
     # （同一 range 的重复审计不应被当作同一组的时间依据）。
     audits = store.con.execute(
-        "SELECT id, commit_hash, range_desc, recorded_at, prediction_time "
+        "SELECT id, commit_hash, range_desc, recorded_at, prediction_time, "
+        "base_commit, head_commit "
         "FROM audit_log WHERE prediction_time IS NOT NULL "
         "ORDER BY prediction_time"
     ).fetchall()
@@ -179,7 +180,7 @@ def build_dataset(
     running_counts: dict[str, list[int]] = {}  # test_id -> [total, fails]
     extractor_cache: dict[tuple[str, str], FeatureExtractor] = {}
 
-    for audit_id, commit, range_desc, audited_at, prediction_time in audits:
+    for audit_id, commit, range_desc, audited_at, prediction_time, base_saved, head_saved in audits:
         while outcome_ptr < len(all_outcomes) and all_outcomes[outcome_ptr][2] < prediction_time:
             tid, oc, _ = all_outcomes[outcome_ptr]
             c = running_counts.setdefault(tid, [0, 0])
@@ -188,8 +189,10 @@ def build_dataset(
                 c[1] += 1
             outcome_ptr += 1
 
-        base = range_desc.split("..")[0]
-        head = commit
+        # 评审：优先使用审计保存的不可变 base/head，而不是从 range 字符串
+        # 重建（工作区审计的 head 已由 patch 保存）。
+        base = base_saved or range_desc.split("..")[0]
+        head = head_saved or commit
         try:
             if (base, head) not in extractor_cache:
                 # 远端改进：先 rev-parse --verify 解析符号 base
@@ -212,15 +215,25 @@ def build_dataset(
         extractor.fail_counts = {t: (c[0], c[1]) for t, c in running_counts.items()}
         extractor.flaky = {t for t, _, _ in store.flaky_tests(as_of=prediction_time)}
 
+        # 评审 #6：标签只按 outcomes.audit_id 归属当前审计；并发审计
+        # 的时间窗重叠不再互串。仅对 audit_id 缺失的历史数据回退时间窗。
         outcomes: dict[str, str] = {}
-        for tid, outcome in store.query(
-            "SELECT test_id, outcome FROM outcomes "
-            "WHERE commit_hash = ? "
-            "AND recorded_at >= ? AND recorded_at <= ? "
-            "ORDER BY recorded_at",
-            (commit, prediction_time, audited_at),
-        ):
-            outcomes[tid] = outcome
+        owned = store.query(
+            "SELECT test_id, outcome FROM outcomes WHERE audit_id = ?",
+            (audit_id,),
+        )
+        if owned:
+            for tid, outcome in owned:
+                outcomes[tid] = outcome
+        else:
+            for tid, outcome in store.query(
+                "SELECT test_id, outcome FROM outcomes "
+                "WHERE commit_hash = ? "
+                "AND recorded_at >= ? AND recorded_at <= ? "
+                "ORDER BY recorded_at",
+                (commit, prediction_time, audited_at),
+            ):
+                outcomes[tid] = outcome
 
         if not outcomes:
             continue

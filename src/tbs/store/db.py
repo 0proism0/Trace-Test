@@ -110,7 +110,11 @@ class SQLiteTraceStore(TraceStore):
                 self.con.execute("ALTER TABLE audit_log ADD COLUMN prediction_time REAL")
 
     def put_snapshot(
-        self, record: TraceRecord, executed: set[str] | None = None, complete: bool = True
+        self,
+        record: TraceRecord,
+        executed: set[str] | None = None,
+        complete: bool = True,
+        publish: bool = True,
     ) -> None:
         if not complete:
             # 评审 Phase 0：不完整的录制不得发布快照
@@ -146,6 +150,8 @@ class SQLiteTraceStore(TraceStore):
             self._store_raw_runs(record, only=fresh)
         if existing is not None:
             record = _union_records(existing, record)
+        if not publish:
+            return  # 制品与运行证据已写；可选择视图与索引等发布时再写
         with self.con:
             # zlib-compress the JSON record: ~10x smaller. Scale note: the
             # full per-test record dominated store size (~29 MB/snapshot at
@@ -390,6 +396,46 @@ class SQLiteTraceStore(TraceStore):
                 "SELECT 1 FROM symbol_index WHERE commit_hash = ? LIMIT 1", (commit,)
             ).fetchone()
         )
+
+    # ---- 分片发布门（评审 #6）----
+    def merge_pending_shard(self, record: TraceRecord, k: int, n: int) -> None:
+        row = self.con.execute(
+            "SELECT record_json, shards_done FROM pending_snapshots WHERE commit_hash = ?",
+            (record.commit,),
+        ).fetchone()
+        if row:
+            prev = TraceRecord.from_json(zlib.decompress(row[0]).decode())
+            record = _union_records(prev, record)
+            done = set(json.loads(row[1])) | {k}
+        else:
+            done = {k}
+        with self.con:
+            self.con.execute(
+                "INSERT OR REPLACE INTO pending_snapshots VALUES (?, ?, ?, ?)",
+                (
+                    record.commit,
+                    sqlite3.Binary(zlib.compress(record.to_json().encode())),
+                    json.dumps(sorted(done)),
+                    n,
+                ),
+            )
+
+    def pending_shard_status(self, commit: str) -> tuple[int, int]:
+        row = self.con.execute(
+            "SELECT shards_done, shard_total FROM pending_snapshots WHERE commit_hash = ?",
+            (commit,),
+        ).fetchone()
+        return (len(json.loads(row[0])), row[1]) if row else (0, 0)
+
+    def pop_pending_snapshot(self, commit: str) -> TraceRecord | None:
+        row = self.con.execute(
+            "SELECT record_json FROM pending_snapshots WHERE commit_hash = ?", (commit,)
+        ).fetchone()
+        if not row:
+            return None
+        with self.con:
+            self.con.execute("DELETE FROM pending_snapshots WHERE commit_hash = ?", (commit,))
+        return TraceRecord.from_json(zlib.decompress(row[0]).decode())
 
     # ---- canary 历史（评审：跨轮探索覆盖）----
     def log_canaries(self, commit: str, test_ids: list[str]) -> None:

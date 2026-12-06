@@ -104,9 +104,33 @@ def record(
         pytest_args = chosen
 
     record = run_and_record(repo, python=python, pytest_args=pytest_args)
-    store.put_snapshot(record)  # shards union-merge into one snapshot
+    if shard is not None:
+        # 评审 #6：分片先存制品与运行证据，不写可选择视图；全部到齐后
+        # 合并为完整快照一次性发布。部分分片不可被选择。
+        store.put_snapshot(record, publish=False)
+        store.merge_pending_shard(record, shard[0], shard[1])
+        done, total = store.pending_shard_status(record.commit)
+        if done == total:
+            merged_pending = store.pop_pending_snapshot(record.commit)
+            assert merged_pending is not None
+            store.put_snapshot(merged_pending)  # 完整快照：现在才可选择
+            return DeltaStats(
+                f"shard {shard[0]}/{shard[1]} (complete, published)",
+                len(record.tests),
+                len(merged_pending.tests),
+                head,
+                int((time.monotonic() - start) * 1000),
+            )
+        return DeltaStats(
+            f"shard {shard[0]}/{shard[1]} (pending, NOT selectable)",
+            len(record.tests),
+            len(record.tests),
+            head,
+            int((time.monotonic() - start) * 1000),
+        )
+    store.put_snapshot(record)
     return DeltaStats(
-        "full" if shard is None else f"shard {shard[0]}/{shard[1]}",
+        "full",
         len(record.tests),
         len(record.tests),
         head,

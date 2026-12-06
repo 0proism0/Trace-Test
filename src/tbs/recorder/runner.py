@@ -157,6 +157,8 @@ def collect_test_ids(repo: str, python: str | None = None) -> list[str]:
         capture_output=True,
         text=True,
     )
+    if out.returncode != 0:
+        raise RuntimeError(f"pytest collection failed: {out.stderr[-300:]}")
     return [
         line.strip()
         for line in out.stdout.splitlines()
@@ -196,14 +198,24 @@ def run_and_record(
         *(pytest_args or []),
     ]
     start = time.monotonic()
-    subprocess.run(cmd, cwd=repo, env=env, check=False, capture_output=True, text=True)
+    proc = subprocess.run(cmd, cwd=repo, env=env, check=False, capture_output=True, text=True)
     duration_ms = int((time.monotonic() - start) * 1000)
+    # 评审：pytest 返回码必须检查。0=全过，1=有测试失败（合法）；
+    # 2/3/4=收集错误/用法错误/中断——此时产出的是不完整数据，拒绝。
+    if proc.returncode not in (0, 1):
+        raise RuntimeError(
+            f"pytest exited with code {proc.returncode} (collection/usage "
+            f"error); recording rejected. stderr: {proc.stderr[-500:]}"
+        )
 
     tests = _load_report(report_file)
 
     # 对账（评审 Phase 0）：完整运行时，收集到的测试 ID 必须与收到的轨迹
     # 一致；不一致说明有 worker 崩溃或输出丢失，拒绝发布不完整快照。
-    if pytest_args is None:
+    # xdist 参数（-n N）不影响完整性对账；只有显式 nodeid 过滤
+    # （delta/分片子集）才跳过全量对账
+    has_nodeid_filter = pytest_args is not None and any("::" in a for a in pytest_args)
+    if not has_nodeid_filter:
         collected = set(collect_test_ids(repo, python=python))
         received = set(tests)
         if collected != received:

@@ -42,7 +42,13 @@ def _latest_outcomes(
     commit: str,
     prediction_time: float | None = None,
     audited_at: float | None = None,
+    audit_id: int | None = None,
 ) -> dict[str, str]:
+    if audit_id is not None:
+        # 评审：标签按 audit_id 归属，不用时间窗（并发审计不互串）
+        owned = store.query("SELECT test_id, outcome FROM outcomes WHERE audit_id = ?", (audit_id,))
+        if owned:
+            return dict(owned)
     query = "SELECT test_id, outcome FROM outcomes WHERE commit_hash = ?"
     params: list = [commit]
 
@@ -71,15 +77,17 @@ def replay(
     report = ReplayReport()
 
     audits = store.query(
-        "SELECT commit_hash, range_desc, recorded_at, prediction_time "
+        "SELECT id, commit_hash, range_desc, recorded_at, prediction_time, "
+        "base_commit, head_commit "
         "FROM audit_log WHERE prediction_time IS NOT NULL "
         "ORDER BY prediction_time"
     )
 
-    for commit, range_desc, audited_at, prediction_time in audits:
+    for audit_id, commit, range_desc, audited_at, prediction_time, base_saved, head_saved in audits:
         try:
-            base = range_desc.split("..")[0]
-            head = commit
+            # 评审：优先使用审计保存的不可变 base/head
+            base = base_saved or range_desc.split("..")[0]
+            head = head_saved or commit
 
             base = subprocess.check_output(
                 ["git", "-C", repo, "rev-parse", "--verify", base],
@@ -96,13 +104,15 @@ def replay(
 
             flaky_set = {t for t, _, _ in store.flaky_tests(as_of=prediction_time)}
 
-            outcomes = _latest_outcomes(store, commit, prediction_time, audited_at)
+            outcomes = _latest_outcomes(
+                store, commit, prediction_time, audited_at, audit_id=audit_id
+            )
 
             if not outcomes:
                 report.errors.append(f"{range_desc}: no audit outcomes")
                 continue
 
-            baseline_failures = store.failing_tests_at(diff.base, as_of=prediction_time)
+            baseline_failures = store.failing_tests_at(diff.base, repo=repo, as_of=prediction_time)
 
             sel = select(
                 diff,

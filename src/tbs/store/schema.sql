@@ -85,6 +85,14 @@ CREATE TABLE IF NOT EXISTS snapshot_versions (
     record_json     BLOB NOT NULL
 );
 
+-- 分片发布门：分片先进入 pending（不可选择），全部到齐后一次性发布
+CREATE TABLE IF NOT EXISTS pending_snapshots (
+    commit_hash  TEXT PRIMARY KEY,
+    record_json  BLOB NOT NULL,
+    shards_done  TEXT NOT NULL,          -- JSON list of completed shard indices
+    shard_total  INTEGER NOT NULL
+);
+
 -- 测试全集（含零覆盖测试；lazy 选择的全集来源）
 CREATE TABLE IF NOT EXISTS test_universe (
     commit_hash TEXT NOT NULL,

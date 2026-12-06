@@ -92,6 +92,9 @@ def unseen_probability_bound(n_stable_runs: int, alpha: float = 0.05) -> float:
 
 
 def canary_detection_probability(n_skipped: int, n_failures: int, k: int) -> float:
+    # 评审：输入校验恢复——非法输入抛错，不返回伪概率
+    if n_skipped < 0 or not 0 <= n_failures <= n_skipped or not 0 <= k <= n_skipped:
+        raise ValueError("Invalid sampling parameters")
     """无放回均匀抽 K 个、其中 n_failures 个会失败时，至少发现一个的概率：
     P = 1 - C(N-F, K)/C(N, K)（超几何）。
     用 log-gamma/超几何实现，避免大整数组合数溢出（评审性能 #3）。

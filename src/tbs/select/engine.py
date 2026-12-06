@@ -190,7 +190,7 @@ def select(
     as_of: float | None = None,
 ) -> Selection:
     if lazy:
-        meta = store.nearest_snapshot_meta(repo, diff.base)
+        meta = store.nearest_snapshot_meta(repo, diff.base, as_of=as_of)
         if meta is None:
             return Selection(
                 [],
