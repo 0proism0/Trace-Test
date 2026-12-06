@@ -51,8 +51,10 @@ class TraceStore(ABC):
         """Most recent snapshot at `commit` or a first-parent ancestor."""
 
     @abstractmethod
-    def put_outcomes(self, commit: str, outcomes: dict[str, tuple[str, int]]) -> None:
-        """outcomes: test_id -> (outcome, duration_ms)"""
+    def put_outcomes(
+        self, commit: str, outcomes: dict[str, tuple[str, int]], audit_id: int | None = None
+    ) -> None:
+        """outcomes: test_id -> (outcome, duration_ms); audit_id 关联审计。"""
 
     @abstractmethod
     def close(self) -> None: ...
@@ -68,6 +70,19 @@ class SQLiteTraceStore(TraceStore):
 
     def _migrate(self) -> None:
         """Add columns introduced after v1 to pre-existing databases."""
+        with self.con:
+            ocols = {r[1] for r in self.con.execute("PRAGMA table_info(outcomes)")}
+            if "audit_id" not in ocols:
+                self.con.execute("ALTER TABLE outcomes ADD COLUMN audit_id INTEGER")
+            acols = {r[1] for r in self.con.execute("PRAGMA table_info(audit_log)")}
+            for col, decl in (
+                ("base_commit", "TEXT"),
+                ("head_commit", "TEXT"),
+                ("policy_version", "TEXT"),
+                ("worktree_patch", "TEXT"),
+            ):
+                if col not in acols:
+                    self.con.execute(f"ALTER TABLE audit_log ADD COLUMN {col} {decl}")
         cols = {r[1] for r in self.con.execute("PRAGMA table_info(test_stability)")}
         with self.con:
             if "union_json" not in cols:
@@ -87,7 +102,12 @@ class SQLiteTraceStore(TraceStore):
             if "prediction_time" not in acols:
                 self.con.execute("ALTER TABLE audit_log ADD COLUMN prediction_time REAL")
 
-    def put_snapshot(self, record: TraceRecord, executed: set[str] | None = None) -> None:
+    def put_snapshot(
+        self, record: TraceRecord, executed: set[str] | None = None, complete: bool = True
+    ) -> None:
+        if not complete:
+            # 评审 Phase 0：不完整的录制不得发布快照
+            raise ValueError("incomplete recording run: snapshot rejected")
         """Store a snapshot. If one already exists for this commit, MERGE by
         union (Phase 3): the stored trace is the union of all recording runs,
         which can only over-select — safe by construction. Per-test stability
@@ -100,6 +120,18 @@ class SQLiteTraceStore(TraceStore):
         """
         fresh = set(record.tests) if executed is None else executed
         existing = self.get_snapshot(record.commit)
+        # 不可变版本（评审：审计引用固定快照版本，不覆盖历史）
+        self.con.execute(
+            "INSERT INTO snapshot_versions (commit_hash, env_fingerprint, "
+            "recorded_at, duration_ms, record_json) VALUES (?, ?, ?, ?, ?)",
+            (
+                record.commit,
+                record.env_fingerprint,
+                record.recorded_at,
+                record.duration_ms_total,
+                sqlite3.Binary(zlib.compress(record.to_json().encode())),
+            ),
+        )
         with self.con:
             # stability first: it must see THIS run's raw symbol sets
             # (_union_records mutates the record in place)
@@ -131,9 +163,29 @@ class SQLiteTraceStore(TraceStore):
                 "INSERT INTO trace_files VALUES (?, ?, ?)",
                 [(record.commit, fpath, _pack_strs(tids)) for fpath, tids in by_file.items()],
             )
+            # 持久符号倒排索引 + 读依赖索引（lazy 选择原型）
+            by_sym: dict[tuple[str, str], set[str]] = {}
+            by_dep: dict[str, set[str]] = {}
+            for t in record.tests.values():
+                for fpath, syms in t.symbols.items():
+                    for s in syms:
+                        by_sym.setdefault((fpath, s), set()).add(t.test_id)
+                for d in t.file_deps:
+                    by_dep.setdefault(d, set()).add(t.test_id)
+            self.con.execute("DELETE FROM symbol_index WHERE commit_hash = ?", (record.commit,))
+            self.con.executemany(
+                "INSERT INTO symbol_index VALUES (?, ?, ?, ?)",
+                [(record.commit, f, s, _pack_strs(tids)) for (f, s), tids in by_sym.items()],
+            )
+            self.con.execute("DELETE FROM dep_index WHERE commit_hash = ?", (record.commit,))
+            self.con.executemany(
+                "INSERT INTO dep_index VALUES (?, ?, ?)",
+                [(record.commit, d, _pack_strs(tids)) for d, tids in by_dep.items()],
+            )
             # outcomes are append-only history (one row per run) — never merged
             self.con.executemany(
-                "INSERT INTO outcomes VALUES (?, ?, ?, ?, ?)",
+                "INSERT INTO outcomes (commit_hash, test_id, outcome, duration_ms, "
+                "recorded_at) VALUES (?, ?, ?, ?, ?)",
                 [
                     (record.commit, t.test_id, t.outcome, t.duration_ms, time.time())
                     for t in record.tests.values()
@@ -249,11 +301,152 @@ class SQLiteTraceStore(TraceStore):
                 return self.get_snapshot(ancestor)  # parse exactly one record
         return None
 
-    def put_outcomes(self, commit: str, outcomes: dict[str, tuple[str, int]]) -> None:
+    def nearest_snapshot_meta(
+        self, repo: str, commit: str, max_walk: int = 50
+    ) -> tuple[str, str] | None:
+        """(commit, env_fingerprint)，不加载 record_json（lazy 选择用）。"""
+        try:
+            out = subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    repo,
+                    "rev-list",
+                    "--first-parent",
+                    f"--max-count={max_walk}",
+                    commit,
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+        except subprocess.CalledProcessError:
+            return None
+        have = {r[0] for r in self.con.execute("SELECT commit_hash FROM snapshots")}
+        for ancestor in out.stdout.split():
+            if ancestor in have:
+                row = self.con.execute(
+                    "SELECT env_fingerprint FROM snapshots WHERE commit_hash = ?",
+                    (ancestor,),
+                ).fetchone()
+                return (ancestor, row[0]) if row else None
+        return None
+
+    def tests_covering_symbol(self, commit: str, path: str, symbol: str) -> set[str]:
+        row = self.con.execute(
+            "SELECT test_ids FROM symbol_index WHERE commit_hash = ? "
+            "AND file_path = ? AND symbol = ?",
+            (commit, path, symbol),
+        ).fetchone()
+        return _unpack_strs(row[0]) if row else set()
+
+    def tests_reading_dep(self, commit: str, dep: str) -> set[str]:
+        row = self.con.execute(
+            "SELECT test_ids FROM dep_index WHERE commit_hash = ? AND dep_path = ?",
+            (commit, dep),
+        ).fetchone()
+        return _unpack_strs(row[0]) if row else set()
+
+    def has_symbol_index(self, commit: str) -> bool:
+        return bool(
+            self.con.execute(
+                "SELECT 1 FROM symbol_index WHERE commit_hash = ? LIMIT 1", (commit,)
+            ).fetchone()
+        )
+
+    # ---- canary 历史（评审：跨轮探索覆盖）----
+    def log_canaries(self, commit: str, test_ids: list[str]) -> None:
         with self.con:
             self.con.executemany(
-                "INSERT INTO outcomes VALUES (?, ?, ?, ?, ?)",
-                [(commit, tid, o, d, time.time()) for tid, (o, d) in outcomes.items()],
+                "INSERT INTO canary_log (commit_hash, test_id, sampled_at) VALUES (?, ?, ?)",
+                [(commit, t, time.time()) for t in test_ids],
+            )
+
+    def recent_canaries(self, days: float = 7.0) -> set[str]:
+        cutoff = time.time() - days * 86400
+        rows = self.con.execute(
+            "SELECT DISTINCT test_id FROM canary_log WHERE sampled_at > ?", (cutoff,)
+        ).fetchall()
+        return {r[0] for r in rows}
+
+    def canary_coverage(self, commit: str) -> tuple[int, int]:
+        """(累计被抽查过的测试数, 当前快照测试总数) — 探索覆盖率分子/分母。"""
+        ever = self.con.execute("SELECT COUNT(DISTINCT test_id) FROM canary_log").fetchone()[0]
+        return ever, len(self.all_tests(commit))
+
+    # ---- 不可变审计身份 ----
+    def create_audit(
+        self,
+        commit: str,
+        range_desc: str,
+        base_commit: str,
+        head_commit: str,
+        prediction_time: float,
+        policy_version: str = "v2",
+        worktree_patch: str | None = None,
+    ) -> int:
+        with self.con:
+            cur = self.con.execute(
+                "INSERT INTO audit_log (commit_hash, range_desc, full_run, "
+                "selected_count, failure_count, missed_json, recorded_at, "
+                "prediction_time, base_commit, head_commit, policy_version, "
+                "worktree_patch) VALUES (?, ?, 0, 0, 0, '[]', ?, ?, ?, ?, ?, ?)",
+                (
+                    commit,
+                    range_desc,
+                    time.time(),
+                    prediction_time,
+                    base_commit,
+                    head_commit,
+                    policy_version,
+                    worktree_patch,
+                ),
+            )
+            rid = cur.lastrowid
+            assert rid is not None
+            return rid
+
+    def finalize_audit(
+        self,
+        audit_id: int,
+        full_run: bool,
+        selected_count: int,
+        failure_count: int,
+        missed: list[str],
+        flaky_missed: list[str] | None = None,
+    ) -> None:
+        with self.con:
+            self.con.execute(
+                "UPDATE audit_log SET full_run = ?, selected_count = ?, "
+                "failure_count = ?, missed_json = ?, flaky_missed_json = ? "
+                "WHERE id = ?",
+                (
+                    int(full_run),
+                    selected_count,
+                    failure_count,
+                    json.dumps(sorted(missed)),
+                    json.dumps(sorted(flaky_missed or [])),
+                    audit_id,
+                ),
+            )
+
+    def snapshot_version_for(self, commit: str) -> int | None:
+        row = self.con.execute(
+            "SELECT id FROM snapshot_versions WHERE commit_hash = ? ORDER BY id DESC LIMIT 1",
+            (commit,),
+        ).fetchone()
+        return row[0] if row else None
+
+    def put_outcomes(
+        self, commit: str, outcomes: dict[str, tuple[str, int]], audit_id: int | None = None
+    ) -> None:
+        """audit_id（评审：不可变审计身份）：标签归属由 audit_id 决定，
+        不再靠 commit 哈希 + 时间戳推断（同一 commit 并发/重复运行不歧义）。"""
+        with self.con:
+            self.con.executemany(
+                "INSERT INTO outcomes (commit_hash, test_id, outcome, duration_ms, "
+                "recorded_at, audit_id) VALUES (?, ?, ?, ?, ?, ?)",
+                [(commit, tid, o, d, time.time(), audit_id) for tid, (o, d) in outcomes.items()],
             )
 
     def tests_covering_files(self, commit: str, files: list[str]) -> set[str]:

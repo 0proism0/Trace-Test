@@ -177,7 +177,9 @@ class PostgresTraceStore(TraceStore):
         return out
 
     # ---- outcomes / stability / audit ----
-    def put_outcomes(self, commit: str, outcomes: dict[str, tuple[str, int]]) -> None:
+    def put_outcomes(
+        self, commit: str, outcomes: dict[str, tuple[str, int]], audit_id: int | None = None
+    ) -> None:
         for tid, (o, d) in outcomes.items():
             self._exec(
                 "INSERT INTO outcomes VALUES (?, ?, ?, ?, ?)", (commit, tid, o, d, time.time())

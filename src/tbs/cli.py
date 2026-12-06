@@ -16,7 +16,12 @@ from tbs.predict.replay import format_report, replay
 from tbs.predict.train import load_model, train
 from tbs.recorder.delta import record as record_delta
 from tbs.recorder.runner import run_and_record
-from tbs.report.stats import fisher_exact_greater, format_risk, unseen_probability_bound
+from tbs.report.stats import (
+    fisher_exact_greater,
+    format_risk,
+    holm_reject,
+    unseen_probability_bound,
+)
 from tbs.select.engine import select as run_select
 from tbs.store.db import SQLiteTraceStore
 
@@ -108,11 +113,39 @@ def _cmd_audit(args: argparse.Namespace) -> int:
     failures = {t.test_id for t in record.tests.values() if t.outcome in ("failed", "error")}
 
     store = _store(args.repo)
+    # 不可变审计身份：先建审计行（含不可变 base/head 与工作区 patch），
+    # 当前运行结果通过 audit_id 归属，不靠时间戳推断。
+    base_resolved = (
+        subprocess.run(
+            ["git", "-C", str(repo), "rev-parse", "--verify", diff.base],
+            check=False,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+        or diff.base
+    )
+    worktree_patch = None
+    if diff.head == "WORKTREE":
+        worktree_patch = subprocess.run(
+            ["git", "-C", str(repo), "diff", diff.base],
+            check=False,
+            capture_output=True,
+            text=True,
+        ).stdout
+    audit_id = store.create_audit(
+        record.commit,
+        args.range,
+        base_resolved,
+        record.commit,
+        audit_started_at,
+        worktree_patch=worktree_patch,
+    )
     # 先写入当前结果，再做 Fisher 的 head_counts 查询（评审 #3：此前在写入
     # 前查询，新 HEAD 上 hf 恒为 0，检验被跳过）。
     store.put_outcomes(
         record.commit,
         {t.test_id: (t.outcome, t.duration_ms) for t in record.tests.values()},
+        audit_id=audit_id,
     )
     # DeFlaker rule: a failure of a QUARANTINED-FLAKY test that was not
     # trace-relevant to this change is label noise, not a missed regression —
@@ -141,40 +174,31 @@ def _cmd_audit(args: argparse.Namespace) -> int:
     head_counts: dict[str, tuple[int, int]] = {}
     for t in record.tests.values():  # head 只取当前运行（已在 DB 中，不重复累加）
         head_counts[t.test_id] = (1, 0) if t.outcome in ("failed", "error") else (0, 1)
+    # Holm 多重校正：同时检验多个 flaky 测试时控制族错误率。
+    candidates = []
     for m in list(flaky_missed):
         bf, bp = base_counts.get(m, (0, 0))
-
-        # 评审 #2：当前结果已在上方写入数据库，head_counts 已包含它；
-        # 不得再手动加一次（双重计数足以翻转显著性结论）。
         hf, hp = head_counts.get(m, (0, 0))
-
         if hf == 0:
             continue
-
         p = fisher_exact_greater(hf, hp, bf, bp)
         base_rate = bf / (bf + bp) if (bf + bp) else 0.0
         head_rate = hf / (hf + hp)
-        if p < 0.05 and head_rate > base_rate:
+        candidates.append((m, p, base_rate, head_rate))
+    significant = holm_reject([c[1] for c in candidates], alpha=0.05)
+    for (m, p, base_rate, head_rate), sig in zip(candidates, significant):
+        if sig and head_rate > base_rate:
             flaky_missed.remove(m)
             missed.append(m)
             print(
                 f"  flaky test significantly worse after change "
-                f"(Fisher p={p:.4g}, {base_rate:.0%} -> {head_rate:.0%})",
+                f"(Fisher p={p:.4g}, Holm-adjusted, {base_rate:.0%} -> {head_rate:.0%})",
                 file=sys.stderr,
             )
     pre_existing = [m for m in raw_missed if m not in flaky_set and m in baseline_failures]
 
-    store.put_audit(
-        record.commit,
-        args.range,
-        sel.full_run,
-        len(sel.tests),
-        len(failures),
-        missed,
-        flaky_missed,
-        # recorded_at 默认写入时刻（运行后）；prediction_time 是运行前截点。
-        # 标签窗口为 [prediction_time, recorded_at]，二者不能相同。
-        prediction_time=audit_started_at,
+    store.finalize_audit(
+        audit_id, sel.full_run, len(sel.tests), len(failures), missed, flaky_missed
     )
     n_audits, n_with_miss, total_missed = store.audit_summary()
     store.close()
@@ -507,6 +531,11 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="rotate canary seed daily: new exploration samples over time",
     )
+    p_sel.add_argument(
+        "--lazy",
+        action="store_true",
+        help="prototype: select via persistent SQL indexes without loading the full snapshot JSON",
+    )
     p_sel.set_defaults(func=_cmd_select)
 
     p_run = sub.add_parser("run", help="select + run affected tests")
@@ -519,6 +548,9 @@ def main(argv: list[str] | None = None) -> int:
     add_common(p_run)
     p_run.add_argument("--canary-rate", type=float, default=0.05)
     p_run.add_argument("--seed", type=int, default=None)
+    p_run.add_argument(
+        "--lazy", action="store_true", help="prototype: lazy selection via persistent SQL indexes"
+    )
     p_run.add_argument(
         "--rotate-canaries",
         action="store_true",

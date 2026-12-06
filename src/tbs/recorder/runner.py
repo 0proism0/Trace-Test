@@ -169,10 +169,14 @@ def run_and_record(
 ) -> TraceRecord:
     """Run the full suite in `repo` under per-test coverage; return a TraceRecord."""
     repo = str(Path(repo).resolve())
-    report_file = Path(repo) / ".tbs" / "recording.report.json"
-    report_file.parent.mkdir(exist_ok=True)
-    for old_part in report_file.parent.glob(f"{report_file.name}.*"):
-        old_part.unlink()
+    # 唯一 run 目录（评审 Phase 0）：每次录制独立 run_id，xdist worker
+    # 只写自己的 part 文件，重试/并发不互相覆盖。
+    import uuid
+
+    run_id = uuid.uuid4().hex[:12]
+    run_dir = Path(repo) / ".tbs" / "runs" / run_id
+    run_dir.mkdir(parents=True, exist_ok=True)
+    report_file = run_dir / "recording.report.json"
 
     env = dict(os.environ)
     env["TBS_REPO"] = repo
@@ -196,6 +200,19 @@ def run_and_record(
     duration_ms = int((time.monotonic() - start) * 1000)
 
     tests = _load_report(report_file)
+
+    # 对账（评审 Phase 0）：完整运行时，收集到的测试 ID 必须与收到的轨迹
+    # 一致；不一致说明有 worker 崩溃或输出丢失，拒绝发布不完整快照。
+    if pytest_args is None:
+        collected = set(collect_test_ids(repo, python=python))
+        received = set(tests)
+        if collected != received:
+            missing = sorted(collected - received)
+            raise RuntimeError(
+                f"incomplete recording: {len(missing)} collected test(s) "
+                f"missing traces (e.g. {missing[:3]}); snapshot rejected"
+            )
+
     _attach_symbols(tests, repo)
 
     return TraceRecord(

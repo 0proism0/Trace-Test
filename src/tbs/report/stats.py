@@ -119,6 +119,20 @@ def canary_detection_probability(n_skipped: int, n_failures: int, k: int) -> flo
     return min(1.0, -math.expm1(log_ratio))
 
 
+def holm_reject(p_values: list[float], alpha: float = 0.05) -> list[bool]:
+    """Holm–Bonferroni 多重检验校正（评审 #6：同时检验 m 个 flaky 测试时，
+    按 p 值升序，第 i 个的显著阈值为 alpha/(m-i+1)）。返回是否拒绝原假设。"""
+    m = len(p_values)
+    order = sorted(range(m), key=lambda i: p_values[i])
+    reject = [False] * m
+    for rank, idx in enumerate(order):
+        if p_values[idx] <= alpha / (m - rank):
+            reject[idx] = True
+        else:
+            break  # Holm 步进：一旦不显著，后续全部不拒绝
+    return reject
+
+
 def recall_lower_bound(caught: int, total_positives: int, alpha: float = 0.05) -> float | None:
     """召回率的单侧 95% 下界（评审 #4：36/36 全捕获也只有约 92% 下界，
     不能宣称普遍 100% 召回）。CP 下界 = Beta^{-1}(alpha; caught, n-caught+1)；

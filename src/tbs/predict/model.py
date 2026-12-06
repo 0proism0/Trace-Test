@@ -126,6 +126,12 @@ class LogisticModel:
 
     def _sigmoid(self, xs: list[float]) -> float:
         z = self.bias + sum(w * v for w, v in zip(self.weights, xs))
+        try:
+            from scipy.special import expit  # 数值稳定（评审）
+
+            return float(expit(z))
+        except ImportError:
+            pass
         if z < -35:
             return 0.0
         if z > 35:

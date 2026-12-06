@@ -147,6 +147,37 @@ class _Ctx:
         return out
 
 
+class LazyCtx(_Ctx):
+    """惰性选择原型：所有覆盖/依赖查询走持久倒排索引（SQL），
+    不反序列化整份快照 record_json。"""
+
+    def __init__(self, diff, store, repo, commit):
+        from types import SimpleNamespace
+
+        super().__init__(diff, store, repo, SimpleNamespace(commit=commit, tests={}))
+        self._commit = commit
+
+    @property
+    def all_tests(self) -> set[str]:
+        return self.store.all_tests(self._commit)
+
+    @property
+    def has_symbols(self) -> bool:
+        return self.store.has_symbol_index(self._commit)
+
+    def coverers_of_file(self, path: str) -> set[str]:
+        return self.store.tests_covering_files(self._commit, [path])
+
+    def coverers_of_symbol(self, path: str, symbol: str) -> set[str]:
+        return self.store.tests_covering_symbol(self._commit, path, symbol)
+
+    def readers_of(self, path: str) -> set[str]:
+        return self.store.tests_reading_dep(self._commit, path)
+
+    def tests_in_file(self, path: str) -> set[str]:
+        return {t for t in self.all_tests if t.split("::")[0] == path}
+
+
 def select(
     diff: DiffResult,
     store: SQLiteTraceStore,
@@ -154,8 +185,32 @@ def select(
     canary_rate: float = 0.05,
     seed: int | None = None,
     rotate_canaries: bool = False,
+    recent_canaries: set[str] | None = None,
+    lazy: bool = False,
     as_of: float | None = None,
 ) -> Selection:
+    if lazy:
+        meta = store.nearest_snapshot_meta(repo, diff.base)
+        if meta is None:
+            return Selection(
+                [],
+                full_run=True,
+                reasons={},
+                notes=[f"R4: no snapshot within walk of {diff.base[:8]} -> full run"],
+            )
+        commit, env_fp = meta
+        if env_fp != env_fingerprint(repo):
+            return Selection(
+                [], full_run=True, reasons={}, notes=["R4: env fingerprint changed -> full run"]
+            )
+        return _select_with_ctx(
+            LazyCtx(diff, store, repo, commit),
+            canary_rate,
+            seed,
+            rotate_canaries,
+            recent_canaries,
+            as_of=as_of,
+        )
     # R4: snapshot resolution
     snapshot = store.nearest_snapshot(repo, diff.base)
 
@@ -179,6 +234,18 @@ def select(
         )
 
     ctx = _Ctx(diff, store, repo, snapshot)
+    return _select_with_ctx(ctx, canary_rate, seed, rotate_canaries, recent_canaries, as_of=as_of)
+
+
+def _select_with_ctx(
+    ctx: _Ctx,
+    canary_rate: float,
+    seed: int | None,
+    rotate_canaries: bool,
+    recent_canaries: set[str] | None,
+    as_of: float | None = None,
+) -> Selection:
+    diff = ctx.diff
     selected: dict[str, list[str]] = {}
     notes: list[str] = []
 
@@ -241,7 +308,15 @@ def select(
     if unselected and canary_rate > 0:
         rng = random.Random(seed)
         k = max(1, int(len(unselected) * canary_rate))
-        canaries = sorted(rng.sample(unselected, min(k, len(unselected))))
+        # 评审：优先久未抽查的测试（recent_canaries 为近 7 天已抽查集合）。
+        # 轮换种子不保证不重叠，靠历史偏好恢复跨轮探索覆盖。
+        fresh = [t for t in unselected if not recent_canaries or t not in recent_canaries]
+        recent = [t for t in unselected if recent_canaries and t in recent_canaries]
+        chosen = rng.sample(fresh, min(k, len(fresh))) if fresh else []
+        remaining = k - len(chosen)
+        if remaining > 0 and recent:
+            chosen += rng.sample(recent, min(remaining, len(recent)))
+        canaries = sorted(chosen)
         for cn in canaries:
             selected.setdefault(cn, []).append("R7: canary (unselected, run for safety monitoring)")
 
@@ -251,7 +326,7 @@ def select(
         reasons=selected,
         notes=notes,
         canaries=canaries,
-        snapshot_commit=snapshot.commit,
+        snapshot_commit=ctx.snapshot.commit,
     )
 
 

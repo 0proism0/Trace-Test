@@ -237,9 +237,11 @@ def build_dataset(
             if outcomes[tid] == "skipped":
                 continue  # 评审 #4：skipped 不是负样本，直接排除
             failed = outcomes[tid] in ("failed", "error")
-            if failed and (tid in flaky or tid in baseline):
-                if exclude_flaky_labels and tid in flaky:
+            if failed and tid in flaky:
+                if exclude_flaky_labels:
                     continue  # label noise: drop entirely
+                # 评审：exclude_flaky_labels=False 必须保留 flaky 失败为正样本
+            elif failed and tid in baseline:
                 failed = False  # pre-existing: not this change's fault
             X.append(extractor.features_for(tid))
             y.append(1 if failed else 0)

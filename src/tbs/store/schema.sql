@@ -68,5 +68,45 @@ CREATE TABLE IF NOT EXISTS audit_log (
     missed_json     TEXT NOT NULL,      -- JSON list of false skips (should be [])
     flaky_missed_json TEXT NOT NULL DEFAULT '[]',
     recorded_at     REAL NOT NULL,
-    prediction_time REAL                -- 特征截点：仅带此字段的审计进入训练集
+    prediction_time REAL,               -- 特征截点：仅带此字段的审计进入训练集
+    base_commit     TEXT,               -- 不可变审计身份（评审：不用 range 字符串）
+    head_commit     TEXT,
+    policy_version  TEXT,
+    worktree_patch  TEXT                -- 工作区审计保存原始 patch（历史可重建）
+);
+
+-- 不可变快照版本：每次录制追加，不覆盖（审计引用固定版本）
+CREATE TABLE IF NOT EXISTS snapshot_versions (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    commit_hash     TEXT NOT NULL,
+    env_fingerprint TEXT NOT NULL,
+    recorded_at     REAL NOT NULL,
+    duration_ms     INTEGER NOT NULL,
+    record_json     BLOB NOT NULL
+);
+
+-- 持久符号级倒排索引（lazy 选择原型：(file,symbol) -> 压缩测试集合）
+CREATE TABLE IF NOT EXISTS symbol_index (
+    commit_hash TEXT NOT NULL,
+    file_path   TEXT NOT NULL,
+    symbol      TEXT NOT NULL,
+    test_ids    BLOB NOT NULL,
+    PRIMARY KEY (commit_hash, file_path, symbol)
+);
+CREATE INDEX IF NOT EXISTS idx_symbol_index_sym ON symbol_index(file_path, symbol);
+
+-- 读依赖倒排索引（lazy 选择）
+CREATE TABLE IF NOT EXISTS dep_index (
+    commit_hash TEXT NOT NULL,
+    dep_path    TEXT NOT NULL,
+    test_ids    BLOB NOT NULL,
+    PRIMARY KEY (commit_hash, dep_path)
+);
+
+-- canary 历史：跨轮累计探索覆盖率与“优先久未抽查”
+CREATE TABLE IF NOT EXISTS canary_log (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    commit_hash TEXT NOT NULL,
+    test_id     TEXT NOT NULL,
+    sampled_at  REAL NOT NULL
 );
