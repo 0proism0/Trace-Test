@@ -119,6 +119,7 @@ class SQLiteTraceStore(TraceStore):
         complete: bool = True,
         publish: bool = True,
         artifact: bool = True,
+        merge_existing: bool = True,
     ) -> None:
         if not complete:
             # 评审 Phase 0：不完整的录制不得发布快照
@@ -165,9 +166,10 @@ class SQLiteTraceStore(TraceStore):
                     if t.test_id in fresh
                 ],
             )
-        if existing is not None and publish:
-            # 评审 #8：pending 分片不得与旧快照合并——旧轨迹会让不完整的
-            # 新执行“看起来完整”。只有发布/全量录制路径才与既有快照合并。
+        if existing is not None and publish and merge_existing:
+            # 评审 #8：pending 分片不得与旧快照合并。
+            # 评审 #9：已通过清单校验的分片发布也不再与旧快照合并——
+            # 否则已删除的测试会被重新引入，发布全集 ≠ 通过校验的全集。
             record = _union_records(existing, record)
         if not publish:
             return  # 制品与运行证据已写；可选择视图与索引等发布时再写
@@ -803,6 +805,7 @@ class SQLiteTraceStore(TraceStore):
                     "dep_index",
                     "test_universe",
                     "trace_runs",
+                    "pending_snapshots",
                 ):
                     self.con.execute(f"DELETE FROM {table} WHERE commit_hash = ?", (c,))
         return len(doomed)

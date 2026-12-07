@@ -131,7 +131,9 @@ def record(
             assert merged_pending is not None
             # executed=set()：运行证据已在各分片录制时记录，发布不重复；
             # artifact=False：版本制品也已在分片阶段写入。
-            store.put_snapshot(merged_pending, executed=set(), artifact=False)
+            # 评审 #9：发布的就是通过清单校验的记录本身，不与旧快照合并，
+            # 已删除的测试不得复活。
+            store.put_snapshot(merged_pending, executed=set(), artifact=False, merge_existing=False)
             return DeltaStats(
                 f"shard {shard[0]}/{shard[1]} (complete, published)",
                 len(record.tests),
