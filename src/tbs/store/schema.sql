@@ -85,6 +85,19 @@ CREATE TABLE IF NOT EXISTS snapshot_versions (
     record_json     BLOB NOT NULL
 );
 
+-- 内容寻址 trace 制品（TB 阶段）：不变轨迹不重复写入；
+-- 清单引用内容哈希，制品先于清单发布
+CREATE TABLE IF NOT EXISTS trace_blobs (
+    blob_hash TEXT PRIMARY KEY,
+    body      BLOB NOT NULL
+);
+CREATE TABLE IF NOT EXISTS trace_manifest (
+    commit_hash TEXT NOT NULL,
+    test_id     TEXT NOT NULL,
+    blob_hash   TEXT NOT NULL,
+    PRIMARY KEY (commit_hash, test_id)
+);
+
 -- 分片发布门：分片先进入 pending（不可选择），全部到齐后一次性发布
 CREATE TABLE IF NOT EXISTS pending_snapshots (
     commit_hash  TEXT PRIMARY KEY,

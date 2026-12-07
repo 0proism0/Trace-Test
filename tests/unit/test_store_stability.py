@@ -1,3 +1,5 @@
+import time
+
 import pytest
 
 from tbs.recorder.runner import TestTrace, TraceRecord
@@ -8,7 +10,7 @@ def _record(commit: str, tests: dict[str, dict]) -> TraceRecord:
     return TraceRecord(
         schema_version=2,
         commit=commit,
-        recorded_at=0.0,
+        recorded_at=time.time(),
         env_fingerprint="fp",
         duration_ms_total=1,
         tests={

@@ -118,29 +118,36 @@ def record(
             )
         # 评审 #6/#7：分片先存制品与运行证据；全部到齐且收集清单完整后
         # 才合并发布。发布不再重复记录执行证据/版本制品。
-        store.put_snapshot(record, publish=False)
-        store.merge_pending_shard(record, shard[0], shard[1], manifest=collected_ids)
-        done, total = store.pending_shard_status(record.commit)
-        if done == total:
-            if not store.pending_manifest_complete(record.commit):
-                raise ValueError(
-                    "shards complete but collected-test manifest not covered; "
-                    "refusing to publish an incomplete suite"
+        # TB-3：pending 合并/校验/弹出/发布在跨进程文件锁内串行
+        with store.publish_lock():
+            store.put_snapshot(record, publish=False)
+            store.merge_pending_shard(record, shard[0], shard[1], manifest=collected_ids)
+            done, total = store.pending_shard_status(record.commit)
+            if done == total:
+                if not store.pending_manifest_complete(record.commit):
+                    raise ValueError(
+                        "shards complete but collected-test manifest not covered; "
+                        "refusing to publish an incomplete suite"
+                    )
+                merged_pending = store.pop_pending_snapshot(record.commit)
+                assert merged_pending is not None
+                # executed=set()：运行证据已在各分片录制时记录，发布不重复；
+                # artifact=False：版本制品也已在分片阶段写入。
+                # 评审 #9：发布的就是通过清单校验的记录本身，不与旧快照合并，
+                # 已删除的测试不得复活。
+                # 评审 #9/#11：新鲜全集 + 存活测试的新旧轨迹并集。
+                # _union_fresh_universe 同时满足：已删除测试不复活，
+                # 存活测试保留旧轨迹（不再有 under-selection）。
+                store.put_snapshot(
+                    merged_pending, executed=set(), artifact=False, merge_existing=True
                 )
-            merged_pending = store.pop_pending_snapshot(record.commit)
-            assert merged_pending is not None
-            # executed=set()：运行证据已在各分片录制时记录，发布不重复；
-            # artifact=False：版本制品也已在分片阶段写入。
-            # 评审 #9：发布的就是通过清单校验的记录本身，不与旧快照合并，
-            # 已删除的测试不得复活。
-            store.put_snapshot(merged_pending, executed=set(), artifact=False, merge_existing=False)
-            return DeltaStats(
-                f"shard {shard[0]}/{shard[1]} (complete, published)",
-                len(record.tests),
-                len(merged_pending.tests),
-                head,
-                int((time.monotonic() - start) * 1000),
-            )
+                return DeltaStats(
+                    f"shard {shard[0]}/{shard[1]} (complete, published)",
+                    len(record.tests),
+                    len(merged_pending.tests),
+                    head,
+                    int((time.monotonic() - start) * 1000),
+                )
         return DeltaStats(
             f"shard {shard[0]}/{shard[1]} (pending, NOT selectable)",
             len(record.tests),

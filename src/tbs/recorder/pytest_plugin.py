@@ -26,6 +26,25 @@ _cov: coverage.Coverage | None = None
 _results: dict[str, dict] = {}
 _repo: str = ""
 
+# 流式分块（TB 阶段）：结果按块落盘，内存由块大小有界，而不是整会话累积
+_chunk_seq = 0
+_CHUNK_SIZE = int(os.environ.get("TBS_CHUNK_SIZE", "200"))
+
+
+def _flush_chunk() -> None:
+    """将当前缓冲写为一个 chunk 文件并清空（有界内存）。"""
+    global _chunk_seq
+    run_dir = os.environ.get("TBS_RUN_DIR")
+    if not run_dir or not _results:
+        return
+    Path(run_dir).mkdir(parents=True, exist_ok=True)
+    _chunk_seq += 1
+    path = Path(run_dir) / f"chunk-{os.getpid()}-{_chunk_seq:05d}.json"
+    with open(path, "w") as f:
+        json.dump(_results, f)
+    _results.clear()
+
+
 # --- file-read tracking (config/data dependency capture) ---
 _read_files: set[str] = set()
 _tracking = False
@@ -99,6 +118,8 @@ def pytest_runtest_teardown(item: pytest.Item) -> None:
     entry = _results.setdefault(item.nodeid, {"outcome": "passed", "duration_s": 0.0})
     entry["coverage"] = cov_map
     entry["file_deps"] = sorted(_read_files)
+    if len(_results) >= _CHUNK_SIZE:
+        _flush_chunk()
     # NOTE: _cov stays alive — the collector is shared across tests
 
 
@@ -114,11 +135,4 @@ def pytest_runtest_logreport(report: pytest.TestReport) -> None:
 
 
 def pytest_sessionfinish(session: pytest.Session) -> None:
-    report_file = os.environ.get("TBS_REPORT_FILE")
-    if report_file:
-        # pytest-xdist: every worker writes its OWN part file (per-pid);
-        # the runner merges them. A single shared file would lose tests.
-        part_file = f"{report_file}.{os.getpid()}"
-        Path(part_file).parent.mkdir(parents=True, exist_ok=True)
-        with open(part_file, "w") as f:
-            json.dump(_results, f)
+    _flush_chunk()  # 收尾冲刷剩余缓冲（chunk 文件由 runner 合并）

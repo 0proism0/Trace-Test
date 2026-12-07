@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import sqlite3
 import subprocess
 import time
@@ -79,6 +81,13 @@ class SQLiteTraceStore(TraceStore):
             ocols = {r[1] for r in self.con.execute("PRAGMA table_info(outcomes)")}
             if "audit_id" not in ocols:
                 self.con.execute("ALTER TABLE outcomes ADD COLUMN audit_id INTEGER")
+            if "execution_id" not in ocols:
+                self.con.execute("ALTER TABLE outcomes ADD COLUMN execution_id TEXT")
+            rcols = {r[1] for r in self.con.execute("PRAGMA table_info(trace_runs)")}
+            if "execution_id" not in rcols:
+                self.con.execute("ALTER TABLE trace_runs ADD COLUMN execution_id TEXT")
+            if "updated_at" not in pcols:
+                self.con.execute("ALTER TABLE pending_snapshots ADD COLUMN updated_at REAL")
             acols = {r[1] for r in self.con.execute("PRAGMA table_info(audit_log)")}
             if "status" not in acols:
                 # 旧数据视为已定稿；新审计 pending -> finalized
@@ -137,6 +146,31 @@ class SQLiteTraceStore(TraceStore):
         fresh = set(record.tests) if executed is None else executed
         existing = self.get_snapshot(record.commit)
         # 不可变版本（评审：审计引用固定快照版本，不覆盖历史）
+        # 内容寻址制品（TB 阶段）：每个测试的轨迹体按内容哈希存储；
+        # INSERT OR IGNORE => 不变轨迹零重写；清单引用内容哈希。
+        with self.con:
+            for tid, t in record.tests.items():
+                body = zlib.compress(
+                    json.dumps(
+                        {
+                            "outcome": t.outcome,
+                            "duration_ms": t.duration_ms,
+                            "coverage": t.coverage,
+                            "symbols": t.symbols,
+                            "file_deps": t.file_deps,
+                        },
+                        sort_keys=True,
+                    ).encode()
+                )
+                blob_hash = hashlib.sha256(body).hexdigest()
+                self.con.execute(
+                    "INSERT OR IGNORE INTO trace_blobs VALUES (?, ?)",
+                    (blob_hash, sqlite3.Binary(body)),
+                )
+                self.con.execute(
+                    "INSERT OR REPLACE INTO trace_manifest VALUES (?, ?, ?)",
+                    (record.commit, tid, blob_hash),
+                )
         # artifact=False：发布已齐分片时不重复写版本制品（评审 #7）
         if artifact:
             self.con.execute(
@@ -157,15 +191,24 @@ class SQLiteTraceStore(TraceStore):
             self._store_raw_runs(record, only=fresh)
             # 评审 #8：outcomes 属于真实执行证据，与是否发布无关——
             # 每次真实执行恰好记录一次；pending 分片也必须记录。
-            self.con.executemany(
-                "INSERT INTO outcomes (commit_hash, test_id, outcome, duration_ms, "
-                "recorded_at) VALUES (?, ?, ?, ?, ?)",
-                [
-                    (record.commit, t.test_id, t.outcome, t.duration_ms, time.time())
-                    for t in record.tests.values()
-                    if t.test_id in fresh
-                ],
-            )
+            # 评审 TB-3：执行 ID 幂等。execution_id = run_id:test_id；
+            # 同一 TraceRecord 的重试不会重复产生 outcome。
+            for t in record.tests.values():
+                if t.test_id not in fresh:
+                    continue
+                exec_id = f"{record.run_id or (record.commit + ':' + str(record.recorded_at))}:{t.test_id}"
+                exists = self.con.execute(
+                    "SELECT 1 FROM outcomes WHERE execution_id = ? LIMIT 1",
+                    (exec_id,),
+                ).fetchone()
+                if exists:
+                    continue  # 幂等重试：同一执行不重复记录
+                self.con.execute(
+                    "INSERT INTO outcomes (commit_hash, test_id, outcome, "
+                    "duration_ms, recorded_at, execution_id) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    (record.commit, t.test_id, t.outcome, t.duration_ms, time.time(), exec_id),
+                )
         if existing is not None and publish and merge_existing:
             # 评审 #8：pending 分片不得与旧快照合并。
             # 评审 #9：已通过清单校验的分片发布也不再与旧快照合并——
@@ -224,19 +267,28 @@ class SQLiteTraceStore(TraceStore):
             )
 
     def _store_raw_runs(self, record: TraceRecord, only: set[str] | None = None) -> None:
-        """保存每次运行的原始轨迹（评审 #2）。run_id 从既有记录数推断。
-        only：仅这些测试是真实执行；继承的快照不计入（评审 #6）。"""
+        """保存每次运行的原始轨迹。execution_id 幂等：同一 run 的重试不重复。"""
         for t in record.tests.values():
             if only is not None and t.test_id not in only:
                 continue
             symset = {(f, s) for f, syms in t.symbols.items() for s in syms}
+            exec_id = (
+                f"{record.run_id or (record.commit + ':' + str(record.recorded_at))}:{t.test_id}"
+            )
+            exists = self.con.execute(
+                "SELECT 1 FROM trace_runs WHERE execution_id = ? LIMIT 1",
+                (exec_id,),
+            ).fetchone()
+            if exists:
+                continue
             run_id = self.con.execute(
                 "SELECT COUNT(*) FROM trace_runs WHERE commit_hash = ? AND test_id = ?",
                 (record.commit, t.test_id),
             ).fetchone()[0]
             self.con.execute(
-                "INSERT INTO trace_runs VALUES (?, ?, ?, ?)",
-                (record.commit, t.test_id, run_id, _pack(symset)),
+                "INSERT INTO trace_runs (commit_hash, test_id, run_id, symbols, "
+                "execution_id) VALUES (?, ?, ?, ?, ?)",
+                (record.commit, t.test_id, run_id, _pack(symset), exec_id),
             )
 
     def _update_stability(self, record: TraceRecord, only: set[str] | None = None) -> None:
@@ -438,13 +490,16 @@ class SQLiteTraceStore(TraceStore):
             done = {k}
         with self.con:
             self.con.execute(
-                "INSERT OR REPLACE INTO pending_snapshots VALUES (?, ?, ?, ?, ?)",
+                "INSERT OR REPLACE INTO pending_snapshots (commit_hash, "
+                "record_json, shards_done, shard_total, manifest_json, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
                 (
                     record.commit,
                     sqlite3.Binary(zlib.compress(record.to_json().encode())),
                     json.dumps(sorted(done)),
                     n,
                     (json.dumps(manifest) if manifest is not None else prev_manifest),
+                    time.time(),
                 ),
             )
 
@@ -808,6 +863,39 @@ class SQLiteTraceStore(TraceStore):
                     "pending_snapshots",
                 ):
                     self.con.execute(f"DELETE FROM {table} WHERE commit_hash = ?", (c,))
+        return len(doomed)
+
+    def publish_lock(self):
+        """跨进程发布锁（TB-3）：pending 合并/弹出/发布在文件锁内串行。
+        单写者事务 + flock，防止并发发布互相覆盖。"""
+        import contextlib
+
+        @contextlib.contextmanager
+        def _lock():
+            lock_path = self.path.parent / "publish.lock"
+            try:
+                import fcntl
+
+                fd = os.open(lock_path, os.O_CREAT | os.O_RDWR)
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                try:
+                    yield
+                finally:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                    os.close(fd)
+            except ImportError:
+                yield  # 非 POSIX：退回单写者事务
+
+        return _lock()
+
+    def prune_pending(self, older_than_s: float = 7 * 86400) -> int:
+        """清理过期 pending 计划（评审：pending-only 计划独立清理）。"""
+        cutoff = time.time() - older_than_s
+        rows = self.con.execute("SELECT commit_hash, updated_at FROM pending_snapshots").fetchall()
+        doomed = [c for c, ts in rows if (ts or 0) < cutoff]
+        with self.con:
+            for c in doomed:
+                self.con.execute("DELETE FROM pending_snapshots WHERE commit_hash = ?", (c,))
         return len(doomed)
 
     def get_cached_index(self, commit: str) -> dict | None:

@@ -37,6 +37,7 @@ class TraceRecord:
     env_fingerprint: str
     duration_ms_total: int
     tests: dict[str, TestTrace]
+    run_id: str = ""  # 执行身份（幂等重试依据，TB 阶段）
 
     def to_json(self) -> str:
         return json.dumps(
@@ -46,6 +47,7 @@ class TraceRecord:
                 "recorded_at": self.recorded_at,
                 "env_fingerprint": self.env_fingerprint,
                 "duration_ms_total": self.duration_ms_total,
+                "run_id": self.run_id,
                 "tests": {
                     t.test_id: {
                         "outcome": t.outcome,
@@ -81,6 +83,7 @@ class TraceRecord:
             env_fingerprint=d["env_fingerprint"],
             duration_ms_total=d["duration_ms_total"],
             tests=tests,
+            run_id=d.get("run_id", ""),
         )
 
 
@@ -106,10 +109,11 @@ def head_commit(repo: str) -> str:
 
 
 def _load_report(report_file: Path) -> dict[str, TestTrace]:
-    """Load and merge per-worker report part files written by the plugin.
-    (One part per process, so plain pytest and pytest-xdist both work.)"""
+    """Load and merge per-worker/chunk report files written by the plugin.
+    (流式分块 + xdist：run 目录下所有 JSON 都是报告的组成部分。)"""
     data: dict = {}
-    for part in sorted(report_file.parent.glob(f"{report_file.name}.*")):
+    run_dir = Path(os.environ.get("TBS_RUN_DIR", report_file.parent))
+    for part in sorted(run_dir.glob("*.json")):
         data.update(json.loads(part.read_text()))
     return {
         nid: TestTrace(
@@ -183,6 +187,7 @@ def run_and_record(
     env = dict(os.environ)
     env["TBS_REPO"] = repo
     env["TBS_REPORT_FILE"] = str(report_file)
+    env["TBS_RUN_DIR"] = str(run_dir)
 
     cmd = [
         python or sys.executable,
@@ -227,11 +232,13 @@ def run_and_record(
 
     _attach_symbols(tests, repo)
 
-    return TraceRecord(
+    record = TraceRecord(
         schema_version=SCHEMA_VERSION,
         commit=head_commit(repo),
         recorded_at=time.time(),
         env_fingerprint=env_fingerprint(repo),
         duration_ms_total=duration_ms,
         tests=tests,
+        run_id=run_id,
     )
+    return record
