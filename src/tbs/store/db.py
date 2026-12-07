@@ -170,7 +170,7 @@ class SQLiteTraceStore(TraceStore):
             # 评审 #8：pending 分片不得与旧快照合并。
             # 评审 #9：已通过清单校验的分片发布也不再与旧快照合并——
             # 否则已删除的测试会被重新引入，发布全集 ≠ 通过校验的全集。
-            record = _union_records(existing, record)
+            record = _union_fresh_universe(existing, record)
         if not publish:
             return  # 制品与运行证据已写；可选择视图与索引等发布时再写
         with self.con:
@@ -834,6 +834,16 @@ class SQLiteTraceStore(TraceStore):
 
     def close(self) -> None:
         self.con.close()
+
+
+def _union_fresh_universe(old: TraceRecord, new: TraceRecord) -> TraceRecord:
+    """与 _union_records 相同，但旧快照中独有的测试被丢弃（已删除测试
+    不得复活）。新鲜记录定义测试全集。"""
+    # 先固定新鲜全集：_union_records 会就地修改 new，事后过滤会失效
+    universe = set(new.tests)
+    merged = _union_records(old, new)
+    merged.tests = {tid: t for tid, t in merged.tests.items() if tid in universe}
+    return merged
 
 
 def _union_records(old: TraceRecord, new: TraceRecord) -> TraceRecord:
