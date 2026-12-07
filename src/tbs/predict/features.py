@@ -168,6 +168,7 @@ def build_dataset(
         "SELECT id, commit_hash, range_desc, recorded_at, prediction_time, "
         "base_commit, head_commit "
         "FROM audit_log WHERE prediction_time IS NOT NULL "
+        "AND status = 'finalized' "  # 评审：pending 不得进入训练
         "ORDER BY prediction_time"
     ).fetchall()
 
@@ -230,6 +231,7 @@ def build_dataset(
                 "SELECT test_id, outcome FROM outcomes "
                 "WHERE commit_hash = ? "
                 "AND recorded_at >= ? AND recorded_at <= ? "
+                "AND audit_id IS NULL "  # 评审：回退仅限无归属的遗留行
                 "ORDER BY recorded_at",
                 (commit, prediction_time, audited_at),
             ):

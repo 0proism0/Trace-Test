@@ -90,7 +90,8 @@ CREATE TABLE IF NOT EXISTS pending_snapshots (
     commit_hash  TEXT PRIMARY KEY,
     record_json  BLOB NOT NULL,
     shards_done  TEXT NOT NULL,          -- JSON list of completed shard indices
-    shard_total  INTEGER NOT NULL
+    shard_total  INTEGER NOT NULL,
+    manifest_json TEXT                   -- 不可变收集清单（发布完整性依据）
 );
 
 -- 测试全集（含零覆盖测试；lazy 选择的全集来源）

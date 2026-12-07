@@ -73,6 +73,9 @@ class SQLiteTraceStore(TraceStore):
     def _migrate(self) -> None:
         """Add columns introduced after v1 to pre-existing databases."""
         with self.con:
+            pcols = {r[1] for r in self.con.execute("PRAGMA table_info(pending_snapshots)")}
+            if "manifest_json" not in pcols:
+                self.con.execute("ALTER TABLE pending_snapshots ADD COLUMN manifest_json TEXT")
             ocols = {r[1] for r in self.con.execute("PRAGMA table_info(outcomes)")}
             if "audit_id" not in ocols:
                 self.con.execute("ALTER TABLE outcomes ADD COLUMN audit_id INTEGER")
@@ -115,6 +118,7 @@ class SQLiteTraceStore(TraceStore):
         executed: set[str] | None = None,
         complete: bool = True,
         publish: bool = True,
+        artifact: bool = True,
     ) -> None:
         if not complete:
             # 评审 Phase 0：不完整的录制不得发布快照
@@ -132,17 +136,19 @@ class SQLiteTraceStore(TraceStore):
         fresh = set(record.tests) if executed is None else executed
         existing = self.get_snapshot(record.commit)
         # 不可变版本（评审：审计引用固定快照版本，不覆盖历史）
-        self.con.execute(
-            "INSERT INTO snapshot_versions (commit_hash, env_fingerprint, "
-            "recorded_at, duration_ms, record_json) VALUES (?, ?, ?, ?, ?)",
-            (
-                record.commit,
-                record.env_fingerprint,
-                record.recorded_at,
-                record.duration_ms_total,
-                sqlite3.Binary(zlib.compress(record.to_json().encode())),
-            ),
-        )
+        # artifact=False：发布已齐分片时不重复写版本制品（评审 #7）
+        if artifact:
+            self.con.execute(
+                "INSERT INTO snapshot_versions (commit_hash, env_fingerprint, "
+                "recorded_at, duration_ms, record_json) VALUES (?, ?, ?, ?, ?)",
+                (
+                    record.commit,
+                    record.env_fingerprint,
+                    record.recorded_at,
+                    record.duration_ms_total,
+                    sqlite3.Binary(zlib.compress(record.to_json().encode())),
+                ),
+            )
         with self.con:
             # stability first: it must see THIS run's raw symbol sets
             # (_union_records mutates the record in place)
@@ -398,27 +404,55 @@ class SQLiteTraceStore(TraceStore):
         )
 
     # ---- 分片发布门（评审 #6）----
-    def merge_pending_shard(self, record: TraceRecord, k: int, n: int) -> None:
+    def merge_pending_shard(
+        self, record: TraceRecord, k: int, n: int, manifest: list[str] | None = None
+    ) -> None:
+        """分片合并必须绑定同一不可变计划与收集清单（评审 #7）：
+        - 不同 shard_total（如 1/3 与 2/2）不得混入同一发布计划；
+        - 收集清单（collected test ids）必须一致；违反即抛错，不合并。"""
         row = self.con.execute(
-            "SELECT record_json, shards_done FROM pending_snapshots WHERE commit_hash = ?",
+            "SELECT record_json, shards_done, shard_total, manifest_json "
+            "FROM pending_snapshots WHERE commit_hash = ?",
             (record.commit,),
         ).fetchone()
+        prev_manifest = None
         if row:
             prev = TraceRecord.from_json(zlib.decompress(row[0]).decode())
+            prev_n = row[2]
+            prev_manifest = row[3]
+            if prev_n != n:
+                raise ValueError(
+                    f"mixed shard plans: pending N={prev_n}, new N={n}; "
+                    f"refusing to merge into one publication plan"
+                )
+            if prev_manifest and manifest is not None and prev_manifest != json.dumps(manifest):
+                raise ValueError("shard collection manifest changed between shards")
             record = _union_records(prev, record)
             done = set(json.loads(row[1])) | {k}
         else:
             done = {k}
         with self.con:
             self.con.execute(
-                "INSERT OR REPLACE INTO pending_snapshots VALUES (?, ?, ?, ?)",
+                "INSERT OR REPLACE INTO pending_snapshots VALUES (?, ?, ?, ?, ?)",
                 (
                     record.commit,
                     sqlite3.Binary(zlib.compress(record.to_json().encode())),
                     json.dumps(sorted(done)),
                     n,
+                    (json.dumps(manifest) if manifest is not None else prev_manifest),
                 ),
             )
+
+    def pending_manifest_complete(self, commit: str) -> bool:
+        """清单完整性：分片覆盖的测试集合 == 收集清单（评审 #7）。"""
+        row = self.con.execute(
+            "SELECT record_json, manifest_json FROM pending_snapshots WHERE commit_hash = ?",
+            (commit,),
+        ).fetchone()
+        if not row or not row[1]:
+            return False
+        record = TraceRecord.from_json(zlib.decompress(row[0]).decode())
+        return set(record.tests) == set(json.loads(row[1]))
 
     def pending_shard_status(self, commit: str) -> tuple[int, int]:
         row = self.con.execute(

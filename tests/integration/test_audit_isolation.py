@@ -52,11 +52,13 @@ def test_concurrent_audits_labels_do_not_contaminate(store):
 def test_shards_invisible_until_complete(store):
     """评审 #6：分片未齐时 nearest_snapshot 不得返回部分快照。"""
     record(str(FIXTURE), store, python=sys.executable, shard=(1, 2))
-    snap = store.nearest_snapshot(str(FIXTURE), "main")
     # 之前的完整快照仍可服务，但 pending 分片不产生新的可选择快照
     done, total = store.pending_shard_status(
         subprocess.run(
-            ["git", "-C", str(FIXTURE), "rev-parse", "HEAD"], capture_output=True, text=True
+            ["git", "-C", str(FIXTURE), "rev-parse", "HEAD"],
+            check=True,
+            capture_output=True,
+            text=True,
         ).stdout.strip()
     )
     assert (done, total) == (1, 2)

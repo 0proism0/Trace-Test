@@ -95,9 +95,11 @@ def record(
         # no usable snapshot or fallback: full record below
 
     pytest_args: list[str] | None = None
+    collected_ids: list[str] | None = None
     if shard is not None:
         k, n = shard
         all_ids = sorted(collect_test_ids(repo, python=python))
+        collected_ids = all_ids  # 不可变收集清单（发布完整性依据）
         chosen = [t for i, t in enumerate(all_ids) if i % n == k - 1]
         if not chosen:
             raise ValueError(f"shard {k}/{n} is empty ({len(all_ids)} tests)")
@@ -105,15 +107,22 @@ def record(
 
     record = run_and_record(repo, python=python, pytest_args=pytest_args)
     if shard is not None:
-        # 评审 #6：分片先存制品与运行证据，不写可选择视图；全部到齐后
-        # 合并为完整快照一次性发布。部分分片不可被选择。
+        # 评审 #6/#7：分片先存制品与运行证据；全部到齐且收集清单完整后
+        # 才合并发布。发布不再重复记录执行证据/版本制品。
         store.put_snapshot(record, publish=False)
-        store.merge_pending_shard(record, shard[0], shard[1])
+        store.merge_pending_shard(record, shard[0], shard[1], manifest=collected_ids)
         done, total = store.pending_shard_status(record.commit)
         if done == total:
+            if not store.pending_manifest_complete(record.commit):
+                raise ValueError(
+                    "shards complete but collected-test manifest not covered; "
+                    "refusing to publish an incomplete suite"
+                )
             merged_pending = store.pop_pending_snapshot(record.commit)
             assert merged_pending is not None
-            store.put_snapshot(merged_pending)  # 完整快照：现在才可选择
+            # executed=set()：运行证据已在各分片录制时记录，发布不重复；
+            # artifact=False：版本制品也已在分片阶段写入。
+            store.put_snapshot(merged_pending, executed=set(), artifact=False)
             return DeltaStats(
                 f"shard {shard[0]}/{shard[1]} (complete, published)",
                 len(record.tests),

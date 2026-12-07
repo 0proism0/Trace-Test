@@ -80,6 +80,7 @@ def replay(
         "SELECT id, commit_hash, range_desc, recorded_at, prediction_time, "
         "base_commit, head_commit "
         "FROM audit_log WHERE prediction_time IS NOT NULL "
+        "AND status = 'finalized' "  # 评审：pending 不得进入回放
         "ORDER BY prediction_time"
     )
 
