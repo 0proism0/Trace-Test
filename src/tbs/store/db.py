@@ -154,7 +154,20 @@ class SQLiteTraceStore(TraceStore):
             # (_union_records mutates the record in place)
             self._update_stability(record, only=fresh)
             self._store_raw_runs(record, only=fresh)
-        if existing is not None:
+            # 评审 #8：outcomes 属于真实执行证据，与是否发布无关——
+            # 每次真实执行恰好记录一次；pending 分片也必须记录。
+            self.con.executemany(
+                "INSERT INTO outcomes (commit_hash, test_id, outcome, duration_ms, "
+                "recorded_at) VALUES (?, ?, ?, ?, ?)",
+                [
+                    (record.commit, t.test_id, t.outcome, t.duration_ms, time.time())
+                    for t in record.tests.values()
+                    if t.test_id in fresh
+                ],
+            )
+        if existing is not None and publish:
+            # 评审 #8：pending 分片不得与旧快照合并——旧轨迹会让不完整的
+            # 新执行“看起来完整”。只有发布/全量录制路径才与既有快照合并。
             record = _union_records(existing, record)
         if not publish:
             return  # 制品与运行证据已写；可选择视图与索引等发布时再写
@@ -206,16 +219,6 @@ class SQLiteTraceStore(TraceStore):
             self.con.executemany(
                 "INSERT INTO test_universe VALUES (?, ?)",
                 [(record.commit, tid) for tid in record.tests],
-            )
-            # outcomes are append-only history (one row per run) — never merged
-            self.con.executemany(
-                "INSERT INTO outcomes (commit_hash, test_id, outcome, duration_ms, "
-                "recorded_at) VALUES (?, ?, ?, ?, ?)",
-                [
-                    (record.commit, t.test_id, t.outcome, t.duration_ms, time.time())
-                    for t in record.tests.values()
-                    if t.test_id in fresh
-                ],
             )
 
     def _store_raw_runs(self, record: TraceRecord, only: set[str] | None = None) -> None:

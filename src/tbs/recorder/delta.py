@@ -107,6 +107,15 @@ def record(
 
     record = run_and_record(repo, python=python, pytest_args=pytest_args)
     if shard is not None:
+        # 评审 #8：先对账本片的新鲜报告——收到的轨迹必须恰好等于本片
+        # 选择的测试，然后才允许与任何旧记录合并。旧快照不得掩盖缺失。
+        received = set(record.tests)
+        if received != set(chosen):
+            missing = sorted(set(chosen) - received)
+            raise RuntimeError(
+                f"shard {k}/{n}: {len(missing)} chosen test(s) produced no "
+                f"fresh report (e.g. {missing[:3]}); shard rejected"
+            )
         # 评审 #6/#7：分片先存制品与运行证据；全部到齐且收集清单完整后
         # 才合并发布。发布不再重复记录执行证据/版本制品。
         store.put_snapshot(record, publish=False)

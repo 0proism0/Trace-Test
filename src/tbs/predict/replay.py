@@ -49,7 +49,10 @@ def _latest_outcomes(
         owned = store.query("SELECT test_id, outcome FROM outcomes WHERE audit_id = ?", (audit_id,))
         if owned:
             return dict(owned)
-    query = "SELECT test_id, outcome FROM outcomes WHERE commit_hash = ?"
+    # 评审 #8：回退仅限无归属遗留行（audit_id IS NULL），与训练一致；
+    # 零自有结果的审计不得继承他人标签。
+    query = "SELECT test_id, outcome FROM outcomes WHERE commit_hash = ? "
+    query += "AND audit_id IS NULL"
     params: list = [commit]
 
     if prediction_time is not None:
