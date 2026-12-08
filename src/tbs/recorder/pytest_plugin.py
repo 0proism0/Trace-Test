@@ -31,6 +31,9 @@ _chunk_seq = 0
 _CHUNK_SIZE = int(os.environ.get("TBS_CHUNK_SIZE", "200"))
 
 
+_flushed_ids: set[str] = set()  # 已落盘的测试（防止 teardown 期 logreport 复活）
+
+
 def _flush_chunk() -> None:
     """将当前缓冲写为一个 chunk 文件并清空（有界内存）。"""
     global _chunk_seq
@@ -42,6 +45,7 @@ def _flush_chunk() -> None:
     path = Path(run_dir) / f"chunk-{os.getpid()}-{_chunk_seq:05d}.json"
     with open(path, "w") as f:
         json.dump(_results, f)
+    _flushed_ids.update(_results.keys())
     _results.clear()
 
 
@@ -126,6 +130,8 @@ def pytest_runtest_teardown(item: pytest.Item) -> None:
 @pytest.hookimpl
 def pytest_runtest_logreport(report: pytest.TestReport) -> None:
     """Record outcome + duration for each test phase (setup/call/teardown)."""
+    if report.nodeid in _flushed_ids:
+        return  # 该测试已落盘；teardown 阶段的 logreport 不得复活空条目
     entry = _results.setdefault(report.nodeid, {"outcome": "passed", "duration_s": 0.0})
     entry["duration_s"] += report.duration
     if report.failed:

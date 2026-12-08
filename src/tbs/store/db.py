@@ -86,6 +86,9 @@ class SQLiteTraceStore(TraceStore):
             rcols = {r[1] for r in self.con.execute("PRAGMA table_info(trace_runs)")}
             if "execution_id" not in rcols:
                 self.con.execute("ALTER TABLE trace_runs ADD COLUMN execution_id TEXT")
+            vcols = {r[1] for r in self.con.execute("PRAGMA table_info(snapshot_versions)")}
+            if "run_id" not in vcols:
+                self.con.execute("ALTER TABLE snapshot_versions ADD COLUMN run_id TEXT")
             if "updated_at" not in pcols:
                 self.con.execute("ALTER TABLE pending_snapshots ADD COLUMN updated_at REAL")
             acols = {r[1] for r in self.con.execute("PRAGMA table_info(audit_log)")}
@@ -172,16 +175,26 @@ class SQLiteTraceStore(TraceStore):
                     (record.commit, tid, blob_hash),
                 )
         # artifact=False：发布已齐分片时不重复写版本制品（评审 #7）
+        # 评审 #12：版本制品按 run_id 幂等——同一执行重试不新增版本。
+        if artifact and record.run_id:
+            dup = self.con.execute(
+                "SELECT 1 FROM snapshot_versions WHERE run_id = ? LIMIT 1",
+                (record.run_id,),
+            ).fetchone()
+            if dup:
+                artifact = False
         if artifact:
             self.con.execute(
                 "INSERT INTO snapshot_versions (commit_hash, env_fingerprint, "
-                "recorded_at, duration_ms, record_json) VALUES (?, ?, ?, ?, ?)",
+                "recorded_at, duration_ms, record_json, run_id) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
                 (
                     record.commit,
                     record.env_fingerprint,
                     record.recorded_at,
                     record.duration_ms_total,
                     sqlite3.Binary(zlib.compress(record.to_json().encode())),
+                    record.run_id,
                 ),
             )
         with self.con:
@@ -271,6 +284,15 @@ class SQLiteTraceStore(TraceStore):
         for t in record.tests.values():
             if only is not None and t.test_id not in only:
                 continue
+            # 评审 #12：execution_id 幂等——已计入的执行不再重复累计
+            exec_id = (
+                f"{record.run_id or (record.commit + ':' + str(record.recorded_at))}:{t.test_id}"
+            )
+            if self.con.execute(
+                "SELECT 1 FROM trace_runs WHERE execution_id = ? LIMIT 1",
+                (exec_id,),
+            ).fetchone():
+                continue
             symset = {(f, s) for f, syms in t.symbols.items() for s in syms}
             exec_id = (
                 f"{record.run_id or (record.commit + ':' + str(record.recorded_at))}:{t.test_id}"
@@ -295,6 +317,15 @@ class SQLiteTraceStore(TraceStore):
         """Track symbol-set Jaccard across runs of the same commit."""
         for t in record.tests.values():
             if only is not None and t.test_id not in only:
+                continue
+            # 评审 #12：execution_id 幂等——已计入的执行不再重复累计
+            exec_id = (
+                f"{record.run_id or (record.commit + ':' + str(record.recorded_at))}:{t.test_id}"
+            )
+            if self.con.execute(
+                "SELECT 1 FROM trace_runs WHERE execution_id = ? LIMIT 1",
+                (exec_id,),
+            ).fetchone():
                 continue
             symset = {(f, s) for f, syms in t.symbols.items() for s in syms}
             row = (
