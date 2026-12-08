@@ -85,6 +85,8 @@ CREATE TABLE IF NOT EXISTS snapshot_versions (
     record_json     BLOB NOT NULL
 );
 
+-- 执行身份唯一约束在 _migrate 中创建（列由 ALTER 添加，schema 里不能先建索引）
+
 -- 内容寻址 trace 制品（TB 阶段）：不变轨迹不重复写入；
 -- 清单引用内容哈希，制品先于清单发布
 CREATE TABLE IF NOT EXISTS trace_blobs (
@@ -96,6 +98,22 @@ CREATE TABLE IF NOT EXISTS trace_manifest (
     test_id     TEXT NOT NULL,
     blob_hash   TEXT NOT NULL,
     PRIMARY KEY (commit_hash, test_id)
+);
+
+-- 发布清单模型（P1.3）：每次发布的不可变记录，含状态机与全集哈希
+CREATE TABLE IF NOT EXISTS manifests (
+    manifest_id             TEXT PRIMARY KEY,
+    project_id              TEXT NOT NULL,
+    commit_hash             TEXT NOT NULL,
+    environment_hash        TEXT NOT NULL,
+    collection_manifest_hash TEXT,
+    test_universe_hash      TEXT NOT NULL,
+    run_plan                TEXT,
+    artifacts_json          TEXT NOT NULL,
+    schema_version          INTEGER NOT NULL,
+    policy_version          TEXT NOT NULL,
+    status                  TEXT NOT NULL,  -- pending|publishing|published|failed
+    created_at              REAL NOT NULL
 );
 
 -- 分片发布门：分片先进入 pending（不可选择），全部到齐后一次性发布

@@ -34,19 +34,26 @@ _CHUNK_SIZE = int(os.environ.get("TBS_CHUNK_SIZE", "200"))
 _flushed_ids: set[str] = set()  # 已落盘的测试（防止 teardown 期 logreport 复活）
 
 
+_buffer_bytes = 0
+_CHUNK_BYTES = int(os.environ.get("TBS_CHUNK_BYTES", str(8 * 1024 * 1024)))
+
+
 def _flush_chunk() -> None:
-    """将当前缓冲写为一个 chunk 文件并清空（有界内存）。"""
-    global _chunk_seq
+    """将当前缓冲写为一个 chunk 文件并清空。字节有界 + 临时文件原子改名。"""
+    global _chunk_seq, _buffer_bytes
     run_dir = os.environ.get("TBS_RUN_DIR")
     if not run_dir or not _results:
         return
     Path(run_dir).mkdir(parents=True, exist_ok=True)
     _chunk_seq += 1
-    path = Path(run_dir) / f"chunk-{os.getpid()}-{_chunk_seq:05d}.json"
-    with open(path, "w") as f:
+    final = Path(run_dir) / f"chunk-{os.getpid()}-{_chunk_seq:05d}.json"
+    tmp = final.with_suffix(".tmp")
+    with open(tmp, "w") as f:  # 临时文件 + 原子改名：读者永远看不到半文件
         json.dump(_results, f)
+    os.replace(tmp, final)
     _flushed_ids.update(_results.keys())
     _results.clear()
+    _buffer_bytes = 0
 
 
 # --- file-read tracking (config/data dependency capture) ---
@@ -106,25 +113,24 @@ def pytest_runtest_setup(item: pytest.Item) -> None:
 
 @pytest.hookimpl(trylast=True)
 def pytest_runtest_teardown(item: pytest.Item) -> None:
-    if _cov is None:
-        return
-    _cov.stop()
-    cov_map: dict[str, list[int]] = {}
-    data = _cov.get_data()
-    for fname in data.measured_files():
-        rel = os.path.relpath(fname, _repo)
-        if rel.startswith(".."):  # interpreter / site-packages: skip
-            continue
-        lines = data.lines(fname) or []
-        cov_map[rel.replace(os.sep, "/")] = sorted(lines)
-    global _tracking
+    global _tracking, _buffer_bytes
+    if _cov is not None:
+        _cov.stop()
+        cov_map: dict[str, list[int]] = {}
+        data = _cov.get_data()
+        for fname in data.measured_files():
+            rel = os.path.relpath(fname, _repo)
+            if rel.startswith(".."):  # interpreter / site-packages: skip
+                continue
+            lines = data.lines(fname) or []
+            cov_map[rel.replace(os.sep, "/")] = sorted(lines)
+        entry = _results.setdefault(item.nodeid, {"outcome": "passed", "duration_s": 0.0})
+        entry["coverage"] = cov_map
+        entry["file_deps"] = sorted(_read_files)
+        # 字节有界估计（在条目完整后累计）
+        _buffer_bytes += len(json.dumps(entry))
     _tracking = False
-    entry = _results.setdefault(item.nodeid, {"outcome": "passed", "duration_s": 0.0})
-    entry["coverage"] = cov_map
-    entry["file_deps"] = sorted(_read_files)
-    if len(_results) >= _CHUNK_SIZE:
-        _flush_chunk()
-    # NOTE: _cov stays alive — the collector is shared across tests
+    # 不在此处冲刷：teardown 阶段的 logreport 还没到，条目未最终定型
 
 
 @pytest.hookimpl
@@ -138,6 +144,12 @@ def pytest_runtest_logreport(report: pytest.TestReport) -> None:
         entry["outcome"] = "failed" if report.when == "call" else "error"
     elif report.skipped and report.when == "setup":
         entry["outcome"] = "skipped"
+    # 评审 P1.1：只有该测试的最终 teardown 报告合并后才允许冲刷；
+    # 冲刷条件 = 测试数阈值或序列化字节阈值
+    if report.when == "teardown" and (
+        len(_results) >= _CHUNK_SIZE or _buffer_bytes >= _CHUNK_BYTES
+    ):
+        _flush_chunk()
 
 
 def pytest_sessionfinish(session: pytest.Session) -> None:

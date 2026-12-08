@@ -114,7 +114,19 @@ def _load_report(report_file: Path) -> dict[str, TestTrace]:
     data: dict = {}
     run_dir = Path(os.environ.get("TBS_RUN_DIR", report_file.parent))
     for part in sorted(run_dir.glob("*.json")):
-        data.update(json.loads(part.read_text()))
+        for nid, entry in json.loads(part.read_text()).items():
+            if nid not in data:
+                data[nid] = entry
+                continue
+            # 评审 P1.1：重复 nodeid 做字段级合并，绝不最后写入覆盖——
+            # 稀疏后条目不得替换完整轨迹
+            cur = data[nid]
+            for key in ("coverage", "symbols", "file_deps"):
+                if not cur.get(key) and entry.get(key):
+                    cur[key] = entry[key]
+            cur["duration_s"] = max(cur.get("duration_s", 0.0), entry.get("duration_s", 0.0))
+            if entry.get("outcome") in ("failed", "error"):
+                cur["outcome"] = entry["outcome"]
     return {
         nid: TestTrace(
             test_id=nid,

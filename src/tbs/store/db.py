@@ -89,6 +89,21 @@ class SQLiteTraceStore(TraceStore):
             vcols = {r[1] for r in self.con.execute("PRAGMA table_info(snapshot_versions)")}
             if "run_id" not in vcols:
                 self.con.execute("ALTER TABLE snapshot_versions ADD COLUMN run_id TEXT")
+            # 唯一约束对已有重复数据的数据库跳过（新库必然成功）
+            for ddl in (
+                (
+                    "CREATE UNIQUE INDEX IF NOT EXISTS ux_outcomes_exec "
+                    "ON outcomes(execution_id) WHERE execution_id IS NOT NULL"
+                ),
+                (
+                    "CREATE UNIQUE INDEX IF NOT EXISTS ux_trace_runs_exec "
+                    "ON trace_runs(execution_id) WHERE execution_id IS NOT NULL"
+                ),
+            ):
+                try:
+                    self.con.execute(ddl)
+                except sqlite3.OperationalError:
+                    pass
             if "updated_at" not in pcols:
                 self.con.execute("ALTER TABLE pending_snapshots ADD COLUMN updated_at REAL")
             acols = {r[1] for r in self.con.execute("PRAGMA table_info(audit_log)")}
@@ -149,31 +164,6 @@ class SQLiteTraceStore(TraceStore):
         fresh = set(record.tests) if executed is None else executed
         existing = self.get_snapshot(record.commit)
         # 不可变版本（评审：审计引用固定快照版本，不覆盖历史）
-        # 内容寻址制品（TB 阶段）：每个测试的轨迹体按内容哈希存储；
-        # INSERT OR IGNORE => 不变轨迹零重写；清单引用内容哈希。
-        with self.con:
-            for tid, t in record.tests.items():
-                body = zlib.compress(
-                    json.dumps(
-                        {
-                            "outcome": t.outcome,
-                            "duration_ms": t.duration_ms,
-                            "coverage": t.coverage,
-                            "symbols": t.symbols,
-                            "file_deps": t.file_deps,
-                        },
-                        sort_keys=True,
-                    ).encode()
-                )
-                blob_hash = hashlib.sha256(body).hexdigest()
-                self.con.execute(
-                    "INSERT OR IGNORE INTO trace_blobs VALUES (?, ?)",
-                    (blob_hash, sqlite3.Binary(body)),
-                )
-                self.con.execute(
-                    "INSERT OR REPLACE INTO trace_manifest VALUES (?, ?, ?)",
-                    (record.commit, tid, blob_hash),
-                )
         # artifact=False：发布已齐分片时不重复写版本制品（评审 #7）
         # 评审 #12：版本制品按 run_id 幂等——同一执行重试不新增版本。
         if artifact and record.run_id:
@@ -277,6 +267,51 @@ class SQLiteTraceStore(TraceStore):
             self.con.executemany(
                 "INSERT INTO test_universe VALUES (?, ?)",
                 [(record.commit, tid) for tid in record.tests],
+            )
+            # 内容寻址制品在合并**之后**写入（P1.3：清单 blob 必须与发布的
+            # 合并轨迹一致）；blob 只含轨迹内容（P1.4：不含 outcome/duration）。
+            universe_hash = hashlib.sha256(json.dumps(sorted(record.tests)).encode()).hexdigest()
+            artifact_hashes = []
+            for tid, t in record.tests.items():
+                body = zlib.compress(
+                    json.dumps(
+                        {
+                            "coverage": t.coverage,
+                            "symbols": t.symbols,
+                            "file_deps": t.file_deps,
+                        },
+                        sort_keys=True,
+                    ).encode()
+                )
+                blob_hash = hashlib.sha256(body).hexdigest()
+                artifact_hashes.append(blob_hash)
+                self.con.execute(
+                    "INSERT OR IGNORE INTO trace_blobs VALUES (?, ?)",
+                    (blob_hash, sqlite3.Binary(body)),
+                )
+                self.con.execute(
+                    "INSERT OR REPLACE INTO trace_manifest VALUES (?, ?, ?)",
+                    (record.commit, tid, blob_hash),
+                )
+            self.con.execute(
+                "INSERT OR IGNORE INTO manifests (manifest_id, project_id, commit_hash, "
+                "environment_hash, collection_manifest_hash, test_universe_hash, "
+                "run_plan, artifacts_json, schema_version, policy_version, "
+                "status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    f"m-{record.commit[:8]}-{record.run_id or time.time_ns()}",
+                    "default",
+                    record.commit,
+                    record.env_fingerprint,
+                    None,
+                    universe_hash,
+                    None,
+                    json.dumps(sorted(set(artifact_hashes))),
+                    record.schema_version,
+                    "v2",
+                    "published",
+                    time.time(),
+                ),
             )
 
     def _store_raw_runs(self, record: TraceRecord, only: set[str] | None = None) -> None:
