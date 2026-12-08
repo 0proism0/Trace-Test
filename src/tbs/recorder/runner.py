@@ -182,6 +182,73 @@ def collect_test_ids(repo: str, python: str | None = None) -> list[str]:
     ]
 
 
+def iter_chunk_records(run_dir: Path):
+    """逐条产出 (nodeid, entry)——流式摄入的读取端（不构造完整记录）。"""
+    for part in sorted(Path(run_dir).glob("*.json")):
+        for nid, entry in json.loads(part.read_text()).items():
+            yield nid, entry
+
+
+def run_and_stream(
+    repo: str, store, python: str | None = None, pytest_args: list[str] | None = None
+) -> tuple[str, int]:
+    """P2.1：跑套件产生分块，逐块摄入；不构造完整 TraceRecord。"""
+    repo = str(Path(repo).resolve())
+    import uuid
+
+    run_id = uuid.uuid4().hex[:12]
+    run_dir = Path(repo) / ".tbs" / "runs" / run_id
+    run_dir.mkdir(parents=True, exist_ok=True)
+    env = dict(os.environ)
+    env["TBS_REPO"] = repo
+    env["TBS_RUN_DIR"] = str(run_dir)
+    env["TBS_REPORT_FILE"] = str(run_dir / "recording.report.json")
+    cmd = [
+        python or sys.executable,
+        "-m",
+        "pytest",
+        "-p",
+        "tbs.recorder.pytest_plugin",
+        "-p",
+        "no:cacheprovider",
+        f"--rootdir={repo}",
+        "--tb=no",
+        "-q",
+        *(pytest_args or []),
+    ]
+    proc = subprocess.run(cmd, cwd=repo, env=env, check=False, capture_output=True, text=True)
+    if proc.returncode not in (0, 1):
+        raise RuntimeError(f"pytest exited {proc.returncode}: {proc.stderr[-300:]}")
+    collected = set(collect_test_ids(repo, python=python))
+    received = {nid for nid, _ in iter_chunk_records(run_dir)}
+    if collected != received:
+        raise RuntimeError("incomplete stream: collected/received mismatch")
+    n = store.ingest_stream(
+        head_commit(repo),
+        env_fingerprint(repo),
+        run_id,
+        _attach_symbols_stream(iter_chunk_records(run_dir), repo),
+    )
+    return head_commit(repo), n
+
+
+def _attach_symbols_stream(records, repo: str):
+    """逐条为流式记录附加符号（行->符号映射按文件缓存，内存有界）。"""
+    line_maps: dict[str, dict[int, str]] = {}
+    for nid, entry in records:
+        syms: dict[str, list[str]] = {}
+        for fpath, lines in entry.get("coverage", {}).items():
+            if not fpath.endswith(".py"):
+                continue
+            if fpath not in line_maps:
+                p = Path(repo) / fpath
+                line_maps[fpath] = line_to_symbol(p.read_text()) if p.exists() else {}
+            lmap = line_maps[fpath]
+            syms[fpath] = sorted({lmap.get(line, "<module>") for line in lines})
+        entry["symbols"] = syms
+        yield nid, entry
+
+
 def run_and_record(
     repo: str, pytest_args: list[str] | None = None, python: str | None = None
 ) -> TraceRecord:

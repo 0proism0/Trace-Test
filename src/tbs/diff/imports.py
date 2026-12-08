@@ -220,6 +220,25 @@ def _parse_all(
     return [_parse_worker(a) for a in items]
 
 
+PARSER_VERSION = "v2"
+
+
+def list_py_files_with_hashes(repo: str, commit: str) -> dict[str, str]:
+    """一次 ls-tree 调用取所有 .py 文件的 blob 哈希（P2.4 增量索引依据）。"""
+    out = subprocess.run(
+        ["git", "-C", repo, "ls-tree", "-r", commit],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    result: dict[str, str] = {}
+    for line in out.stdout.splitlines():
+        meta, _, path = line.partition("\t")
+        if path.endswith(".py"):
+            result[path] = meta.split()[2]
+    return result
+
+
 def build_static_index(repo: str, commit: str, store=None) -> StaticIndex:
     key = (str(Path(repo).resolve()), commit)
     if key in _INDEX_CACHE:
@@ -243,8 +262,48 @@ def build_static_index(repo: str, commit: str, store=None) -> StaticIndex:
     sources = git_show_many(repo, commit, py_files)  # one batched git call
     index = StaticIndex(commit=commit, py_files=py_files)
     items = [(p, s) for p in py_files if (s := sources.get(p)) is not None]
+    # P2.4：blob 级缓存——同一 blob 哈希永不重解析（未变文件不重读）
+    blob_hashes = list_py_files_with_hashes(repo, commit) if store else {}
+    to_parse: list[tuple[str, str]] = []
+    cached_results: list[tuple[str, dict, set]] = []
+    for path, source in items:
+        bh = blob_hashes.get(path)
+        if bh and store is not None:
+            row = store.con.execute(
+                "SELECT payload FROM blob_analysis WHERE blob_hash = ? AND parser_version = ?",
+                (bh, PARSER_VERSION),
+            ).fetchone()
+            if row:
+                import json as _json
+
+                payload = _json.loads(row[0])
+                cached_results.append(
+                    (
+                        path,
+                        {n: set(syms) for n, syms in payload["names"].items()},
+                        set(payload["imports"]),
+                    )
+                )
+                continue
+        to_parse.append((path, source))
+
     worker_count = min(8, os.cpu_count() or 1)
-    for path, names, imported in _parse_all(items, py_set, worker_count):
+    parsed = _parse_all(to_parse, py_set, worker_count)
+    for path, names, imported in parsed:
+        if store is not None and blob_hashes.get(path):
+            import json as _json
+
+            payload = _json.dumps(
+                {
+                    "names": {n: sorted(syms) for n, syms in names.items()},
+                    "imports": sorted(imported),
+                }
+            )
+            store.con.execute(
+                "INSERT OR REPLACE INTO blob_analysis VALUES (?, ?, ?)",
+                (blob_hashes[path], PARSER_VERSION, payload),
+            )
+    for path, names, imported in cached_results + parsed:
         index.imports[path] = imported
         for n, syms in names.items():
             index.references.setdefault(n, set()).update((path, s) for s in syms)

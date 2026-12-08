@@ -70,6 +70,14 @@ def _cmd_record(args: argparse.Namespace) -> int:
     if args.shard:
         k, _, n = args.shard.partition("/")
         shard = (int(k), int(n))
+    if getattr(args, "stream", False):
+        # P2.1：流式摄入（不构造完整 TraceRecord；记录从 blob 重建）
+        from tbs.recorder.runner import run_and_stream
+
+        commit, n = run_and_stream(args.repo, store, python=args.python or sys.executable)
+        print(f"stream: ingested {n} tests at {commit[:8]} (bounded chunks)", file=sys.stderr)
+        store.close()
+        return 0
     if args.delta or shard:
         stats = record_delta(
             args.repo, store, python=args.python or sys.executable, delta=args.delta, shard=shard
@@ -464,6 +472,11 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         metavar="K/N",
         help="record only shard K of N (union-merged across runs)",
+    )
+    p_rec.add_argument(
+        "--stream",
+        action="store_true",
+        help="streaming ingestion: bounded chunks, snapshot rebuilt from blobs",
     )
     p_rec.set_defaults(func=_cmd_record)
 

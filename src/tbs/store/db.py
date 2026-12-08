@@ -12,7 +12,7 @@ import zlib
 from abc import ABC, abstractmethod
 from pathlib import Path
 
-from tbs.recorder.runner import TraceRecord
+from tbs.recorder.runner import SCHEMA_VERSION, TestTrace, TraceRecord
 
 _SCHEMA = (Path(__file__).parent / "schema.sql").read_text()
 
@@ -89,6 +89,11 @@ class SQLiteTraceStore(TraceStore):
             vcols = {r[1] for r in self.con.execute("PRAGMA table_info(snapshot_versions)")}
             if "run_id" not in vcols:
                 self.con.execute("ALTER TABLE snapshot_versions ADD COLUMN run_id TEXT")
+            mcols = {r[1] for r in self.con.execute("PRAGMA table_info(manifests)")}
+            if "parent_commit" not in mcols:
+                self.con.execute("ALTER TABLE manifests ADD COLUMN parent_commit TEXT")
+            if "is_checkpoint" not in mcols:
+                self.con.execute("ALTER TABLE manifests ADD COLUMN is_checkpoint INTEGER DEFAULT 0")
             # 唯一约束对已有重复数据的数据库跳过（新库必然成功）
             for ddl in (
                 (
@@ -313,6 +318,7 @@ class SQLiteTraceStore(TraceStore):
                     time.time(),
                 ),
             )
+            self._write_trace_delta(record.commit)
 
     def _store_raw_runs(self, record: TraceRecord, only: set[str] | None = None) -> None:
         """保存每次运行的原始轨迹。execution_id 幂等：同一 run 的重试不重复。"""
@@ -414,9 +420,247 @@ class SQLiteTraceStore(TraceStore):
         if not row:
             return None
         raw = row[0]
+        if raw is None:
+            # P2.1：流式存储的快照没有整份 JSON——按清单从 blob 重建，
+            # 不反序列化整份记录（协调者内存由块大小有界）
+            return self._reconstruct_from_blobs(commit)
         if isinstance(raw, bytes):  # compressed (new format)
             return TraceRecord.from_json(zlib.decompress(raw).decode())
         return TraceRecord.from_json(raw)  # legacy plain-text JSON
+
+    def ingest_stream(
+        self, commit: str, env_fingerprint: str, run_id: str, records, publish: bool = True
+    ) -> int:
+        """P2.1：流式摄入——逐条消费 (nodeid, entry)，只累积索引映射，
+        不构造完整 TraceRecord。返回摄入的测试数。
+        发布视图 snapshots.record_json 为 NULL（读取时从 blob 重建）。"""
+        by_file: dict[str, set[str]] = {}
+        by_sym: dict[tuple[str, str], set[str]] = {}
+        by_dep: dict[str, set[str]] = {}
+        universe: list[str] = []
+        artifact_hashes: list[str] = []
+        n = 0
+        for tid, entry in records:
+            n += 1
+            universe.append(tid)
+            cov = entry.get("coverage", {})
+            syms = entry.get("symbols", {})
+            deps = entry.get("file_deps", [])
+            for f in cov:
+                by_file.setdefault(f, set()).add(tid)
+            for f, ss in syms.items():
+                for s in ss:
+                    by_sym.setdefault((f, s), set()).add(tid)
+            for d in deps:
+                by_dep.setdefault(d, set()).add(tid)
+            body = zlib.compress(
+                json.dumps(
+                    {
+                        "coverage": cov,
+                        "symbols": syms,
+                        "file_deps": deps,
+                    },
+                    sort_keys=True,
+                ).encode()
+            )
+            bh = hashlib.sha256(body).hexdigest()
+            artifact_hashes.append(bh)
+            outcome = entry.get("outcome", "unknown")
+            duration_ms = int(entry.get("duration_s", 0.0) * 1000)
+            trace = TestTrace(
+                test_id=tid,
+                outcome=outcome,
+                duration_ms=duration_ms,
+                coverage=cov,
+                symbols=syms,
+                file_deps=deps,
+            )
+            self._ingest_single_blob(commit, tid, bh, body, trace, run_id)
+        if not publish:
+            return n
+        with self.con:
+            self.con.execute(
+                "INSERT OR REPLACE INTO snapshots VALUES (?, ?, ?, ?, NULL)",
+                (commit, env_fingerprint, time.time(), 0),
+            )
+            self._write_indexes(commit, by_file, by_sym, by_dep, universe)
+            universe_hash = hashlib.sha256(json.dumps(sorted(universe)).encode()).hexdigest()
+            self.con.execute(
+                "INSERT OR IGNORE INTO manifests (manifest_id, project_id, "
+                "commit_hash, environment_hash, collection_manifest_hash, "
+                "test_universe_hash, run_plan, artifacts_json, schema_version, "
+                "policy_version, status, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    f"m-{commit[:8]}-{run_id or time.time_ns()}",
+                    "default",
+                    commit,
+                    env_fingerprint,
+                    None,
+                    universe_hash,
+                    None,
+                    json.dumps(sorted(set(artifact_hashes))),
+                    SCHEMA_VERSION,
+                    "v2",
+                    "published",
+                    time.time(),
+                ),
+            )
+            self._write_trace_delta(commit)
+        return n
+
+    def reconstruct_manifest(self, commit: str) -> dict[str, str]:
+        """P2.3：从检查点 + delta 链重建某 commit 的完整清单。
+        重构深度由定期检查点有界。"""
+        m = self.con.execute(
+            "SELECT parent_commit, is_checkpoint FROM manifests "
+            "WHERE commit_hash = ? ORDER BY created_at DESC LIMIT 1",
+            (commit,),
+        ).fetchone()
+        if m is None:
+            return {}
+        if m[1]:
+            return dict(
+                self.con.execute(
+                    "SELECT test_id, blob_hash FROM trace_manifest WHERE commit_hash = ?",
+                    (commit,),
+                ).fetchall()
+            )
+        parent = m[0]
+        base = self.reconstruct_manifest(parent) if parent else {}
+        for tid, bh in self.con.execute(
+            "SELECT test_id, blob_hash FROM trace_delta WHERE commit_hash = ?",
+            (commit,),
+        ).fetchall():
+            base[tid] = bh
+        return base
+
+    def _write_trace_delta(self, commit: str) -> None:
+        """P2.3：只记录相对父清单变化的条目；每第 10 个快照为检查点。
+        父清单由重建函数沿 delta 链回溯，重构深度有界。"""
+        prev = self.con.execute(
+            "SELECT commit_hash FROM snapshots WHERE recorded_at < ("
+            "SELECT recorded_at FROM snapshots WHERE commit_hash = ?) "
+            "ORDER BY recorded_at DESC LIMIT 1",
+            (commit,),
+        ).fetchone()
+        parent = prev[0] if prev else None
+        current = dict(
+            self.con.execute(
+                "SELECT test_id, blob_hash FROM trace_manifest WHERE commit_hash = ?",
+                (commit,),
+            ).fetchall()
+        )
+        if parent:
+            base = self.reconstruct_manifest(parent)
+        else:
+            base = {}
+        with self.con:
+            self.con.execute(
+                "UPDATE manifests SET parent_commit = ?, is_checkpoint = ? WHERE commit_hash = ?",
+                (parent, 1 if not parent or self._snapshot_count(commit) % 10 == 0 else 0, commit),
+            )
+            if parent:
+                for tid, bh in current.items():
+                    if base.get(tid) != bh:
+                        self.con.execute(
+                            "INSERT OR REPLACE INTO trace_delta VALUES (?, ?, ?)",
+                            (commit, tid, bh),
+                        )
+
+    def _snapshot_count(self, commit: str) -> int:
+        return self.con.execute(
+            "SELECT COUNT(*) FROM manifests WHERE commit_hash <= ?", (commit,)
+        ).fetchone()[0]
+
+    def _ingest_single_blob(self, commit, tid, bh, body, trace, run_id) -> None:
+        with self.con:
+            self.con.execute(
+                "INSERT OR IGNORE INTO trace_blobs VALUES (?, ?)", (bh, sqlite3.Binary(body))
+            )
+            self.con.execute(
+                "INSERT OR REPLACE INTO trace_manifest VALUES (?, ?, ?)", (commit, tid, bh)
+            )
+            exec_id = f"{run_id}:{tid}"
+            if not self.con.execute(
+                "SELECT 1 FROM outcomes WHERE execution_id = ?", (exec_id,)
+            ).fetchone():
+                self.con.execute(
+                    "INSERT INTO outcomes (commit_hash, test_id, outcome, "
+                    "duration_ms, recorded_at, execution_id) VALUES (?, ?, ?, ?, ?, ?)",
+                    (commit, tid, trace.outcome, trace.duration_ms, time.time(), exec_id),
+                )
+            if not self.con.execute(
+                "SELECT 1 FROM trace_runs WHERE execution_id = ?", (exec_id,)
+            ).fetchone():
+                symset = {(f, s) for f, ss in trace.symbols.items() for s in ss}
+                run_num = self.con.execute(
+                    "SELECT COUNT(*) FROM trace_runs WHERE commit_hash = ? AND test_id = ?",
+                    (commit, tid),
+                ).fetchone()[0]
+                self.con.execute(
+                    "INSERT INTO trace_runs (commit_hash, test_id, run_id, symbols, "
+                    "execution_id) VALUES (?, ?, ?, ?, ?)",
+                    (commit, tid, run_num, _pack(symset), exec_id),
+                )
+
+    def _write_indexes(self, commit, by_file, by_sym, by_dep, universe) -> None:
+        self.con.execute("DELETE FROM trace_files WHERE commit_hash = ?", (commit,))
+        self.con.executemany(
+            "INSERT INTO trace_files VALUES (?, ?, ?)",
+            [(commit, f, _pack_strs(tids)) for f, tids in by_file.items()],
+        )
+        self.con.execute("DELETE FROM symbol_index WHERE commit_hash = ?", (commit,))
+        self.con.executemany(
+            "INSERT INTO symbol_index VALUES (?, ?, ?, ?)",
+            [(commit, f, s, _pack_strs(tids)) for (f, s), tids in by_sym.items()],
+        )
+        self.con.execute("DELETE FROM dep_index WHERE commit_hash = ?", (commit,))
+        self.con.executemany(
+            "INSERT INTO dep_index VALUES (?, ?, ?)",
+            [(commit, d, _pack_strs(tids)) for d, tids in by_dep.items()],
+        )
+        self.con.execute("DELETE FROM test_universe WHERE commit_hash = ?", (commit,))
+        self.con.executemany(
+            "INSERT INTO test_universe VALUES (?, ?)",
+            [(commit, tid) for tid in universe],
+        )
+
+    def _reconstruct_from_blobs(self, commit: str) -> TraceRecord | None:
+        rows = self.con.execute(
+            "SELECT test_id, blob_hash FROM trace_manifest WHERE commit_hash = ?",
+            (commit,),
+        ).fetchall()
+        if not rows:
+            return None
+        meta = self.con.execute(
+            "SELECT env_fingerprint, recorded_at FROM snapshots WHERE commit_hash = ?",
+            (commit,),
+        ).fetchone()
+        tests: dict[str, TestTrace] = {}
+        for tid, bh in rows:
+            body = self.con.execute(
+                "SELECT body FROM trace_blobs WHERE blob_hash = ?", (bh,)
+            ).fetchone()
+            if not body:
+                continue
+            content = json.loads(zlib.decompress(bytes(body[0])).decode())
+            tests[tid] = TestTrace(
+                test_id=tid,
+                outcome="unknown",
+                duration_ms=0,
+                coverage=content["coverage"],
+                symbols=content["symbols"],
+                file_deps=content["file_deps"],
+            )
+        return TraceRecord(
+            schema_version=SCHEMA_VERSION,
+            commit=commit,
+            recorded_at=meta[1] if meta else 0.0,
+            env_fingerprint=meta[0] if meta else "",
+            duration_ms_total=0,
+            tests=tests,
+        )
 
     def nearest_snapshot(
         self, repo: str, commit: str, max_walk: int = 50, as_of: float | None = None

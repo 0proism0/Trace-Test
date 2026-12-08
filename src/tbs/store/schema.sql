@@ -4,7 +4,7 @@ CREATE TABLE IF NOT EXISTS snapshots (
     env_fingerprint TEXT NOT NULL,
     recorded_at     REAL NOT NULL,
     duration_ms     INTEGER NOT NULL,
-    record_json     TEXT NOT NULL       -- full TraceRecord JSON (source of truth)
+    record_json     BLOB                -- 压缩记录；流式摄入时为 NULL（从 blob 重建）
 );
 
 -- file-level inverted index: one row per (commit, file) with a compressed
@@ -86,6 +86,30 @@ CREATE TABLE IF NOT EXISTS snapshot_versions (
 );
 
 -- 执行身份唯一约束在 _migrate 中创建（列由 ALTER 添加，schema 里不能先建索引）
+
+-- blob 级静态分析缓存（P2.4）：同一 git blob 永不重解析
+CREATE TABLE IF NOT EXISTS blob_analysis (
+    blob_hash      TEXT NOT NULL,
+    parser_version TEXT NOT NULL,
+    payload        TEXT NOT NULL,   -- JSON: {names: {name: [symbols]}, imports: [files]}
+    PRIMARY KEY (blob_hash, parser_version)
+);
+
+-- 整型字典（P2.2）：字符串只存一次，索引引用整数
+CREATE TABLE IF NOT EXISTS string_dict (
+    id    INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind  TEXT NOT NULL,
+    value TEXT NOT NULL,
+    UNIQUE(kind, value)
+);
+
+-- 存储 delta（P2.3）：仅记录相对父快照变化的条目；检查点定期全量
+CREATE TABLE IF NOT EXISTS trace_delta (
+    commit_hash TEXT NOT NULL,
+    test_id     TEXT NOT NULL,
+    blob_hash   TEXT NOT NULL,
+    PRIMARY KEY (commit_hash, test_id)
+);
 
 -- 内容寻址 trace 制品（TB 阶段）：不变轨迹不重复写入；
 -- 清单引用内容哈希，制品先于清单发布
