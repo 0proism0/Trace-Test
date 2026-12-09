@@ -140,6 +140,20 @@ CREATE TABLE IF NOT EXISTS manifests (
     created_at              REAL NOT NULL
 );
 
+-- 代际发布（P3.1）：读者只看到完整代际；崩溃可恢复
+CREATE TABLE IF NOT EXISTS publication_generations (
+    generation_id TEXT PRIMARY KEY,
+    project_id    TEXT NOT NULL,
+    commit_hash   TEXT NOT NULL,
+    status        TEXT NOT NULL,   -- pending | publishing | published | failed
+    created_at    REAL NOT NULL,
+    published_at  REAL
+);
+CREATE TABLE IF NOT EXISTS current_generation (
+    project_id    TEXT PRIMARY KEY,
+    generation_id TEXT NOT NULL
+);
+
 -- 分片发布门：分片先进入 pending（不可选择），全部到齐后一次性发布
 CREATE TABLE IF NOT EXISTS pending_snapshots (
     commit_hash  TEXT PRIMARY KEY,
