@@ -81,24 +81,39 @@ def replay(
 
     audits = store.query(
         "SELECT id, commit_hash, range_desc, recorded_at, prediction_time, "
-        "base_commit, head_commit "
+        "base_commit, head_commit, worktree_patch "
         "FROM audit_log WHERE prediction_time IS NOT NULL "
         "AND status = 'finalized' "  # 评审：pending 不得进入回放
         "ORDER BY prediction_time"
     )
 
-    for audit_id, commit, range_desc, audited_at, prediction_time, base_saved, head_saved in audits:
+    for (
+        audit_id,
+        commit,
+        range_desc,
+        audited_at,
+        prediction_time,
+        base_saved,
+        head_saved,
+        worktree_patch,
+    ) in audits:
         try:
             # 评审：优先使用审计保存的不可变 base/head
             base = base_saved or range_desc.split("..")[0]
             head = head_saved or commit
 
-            base = subprocess.check_output(
-                ["git", "-C", repo, "rev-parse", "--verify", base],
-                text=True,
-            ).strip()
+            if worktree_patch:
+                # P4.1：工作区审计使用保存的 patch 重建 diff，而不是重新
+                # 计算（历史工作区已不存在）
+                from tbs.diff.git_diff import parse_unified_patch
 
-            diff = get_diff(repo, base, head)
+                diff = parse_unified_patch(worktree_patch, base)
+            else:
+                base = subprocess.check_output(
+                    ["git", "-C", repo, "rev-parse", "--verify", base],
+                    text=True,
+                ).strip()
+                diff = get_diff(repo, base, head)
 
             snapshot = store.nearest_snapshot(repo, diff.base)
 

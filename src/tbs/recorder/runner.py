@@ -298,7 +298,10 @@ def run_and_record(
     # 一致；不一致说明有 worker 崩溃或输出丢失，拒绝发布不完整快照。
     # xdist 参数（-n N）不影响完整性对账；只有显式 nodeid 过滤
     # （delta/分片子集）才跳过全量对账
-    has_nodeid_filter = pytest_args is not None and any("::" in a for a in pytest_args)
+    # 路径或 nodeid 过滤都算子集运行（跳过全量对账）；纯选项（-n 4）不算
+    has_nodeid_filter = pytest_args is not None and any(
+        "::" in a or not a.startswith("-") for a in pytest_args
+    )
     if not has_nodeid_filter:
         collected = set(collect_test_ids(repo, python=python))
         received = set(tests)

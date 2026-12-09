@@ -48,6 +48,43 @@ class FileObjectStore:
         return self._path(key).exists()
 
 
+def export_features(
+    store, repo: str, out_dir: str | Path, project: str = "default", epoch: str = "e1"
+) -> str | None:
+    """把训练特征集导出为 Parquet/NDJSON（Phase 4 分析）。
+    返回对象 key；无数据返回 None。"""
+    from tbs.predict.features import FEATURE_NAMES, build_dataset
+
+    X, y, meta = build_dataset(store, repo)
+    if not X:
+        return None
+    rows = [
+        {
+            "audit_group": g,
+            "test_id": tid,
+            "label": label,
+            **{f"f_{name}": val for name, val in zip(FEATURE_NAMES, vec)},
+        }
+        for (g, tid), vec, label in zip(meta, X, y)
+    ]
+    key = f"{project}/{epoch}/features"
+    try:
+        import io
+
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        buf = io.BytesIO()
+        pq.write_table(pa.Table.from_pylist(rows), buf)
+        key += ".parquet"
+        data = buf.getvalue()
+    except ImportError:
+        key += ".ndjson.gz"
+        data = gzip.compress("\n".join(json.dumps(r) for r in rows).encode())
+    FileObjectStore(out_dir).put_if_absent(key, data)
+    return key
+
+
 def content_key(data: bytes, prefix: str = "traces") -> str:
     return f"{prefix}/{hashlib.sha256(data).hexdigest()}"
 

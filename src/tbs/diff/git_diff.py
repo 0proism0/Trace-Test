@@ -60,6 +60,38 @@ def normalize_path(path: str) -> str:
     return p
 
 
+def parse_unified_patch(text: str, base: str) -> DiffResult:
+    """从保存的统一 diff patch 重建 DiffResult（消费工作区审计存档）。"""
+    result = DiffResult(base=base, head="WORKTREE")
+    lines_by_path: dict[str, set[int]] = {}
+    current: str | None = None
+    for line in text.splitlines():
+        if line.startswith("+++ "):
+            target = line[4:].strip()
+            current = None if target == "/dev/null" else normalize_path(target.removeprefix("b/"))
+            if current is not None:
+                lines_by_path.setdefault(current, set())
+        elif current is not None and line.startswith("@@"):
+            m = _HUNK_RE.match(line)
+            if m:
+                new_start = int(m.group(3))
+                new_count = int(m.group(4)) if m.group(4) is not None else 1
+                if new_count == 0:
+                    lines_by_path[current].add(new_start)
+                else:
+                    lines_by_path[current].update(range(new_start, new_start + new_count))
+    for path, lines in sorted(lines_by_path.items()):
+        result.changes.append(
+            FileChange(
+                path=path,
+                kind=classify(path),
+                added_lines=frozenset(lines),
+                status="M",
+            )
+        )
+    return result
+
+
 def get_diff(
     repo: str,
     base: str,
