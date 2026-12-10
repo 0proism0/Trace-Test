@@ -71,8 +71,8 @@ def export_features(
     try:
         import io
 
-        import pyarrow as pa
-        import pyarrow.parquet as pq
+        import pyarrow as pa  # type: ignore[import-not-found]
+        import pyarrow.parquet as pq  # type: ignore[import-not-found]
 
         buf = io.BytesIO()
         pq.write_table(pa.Table.from_pylist(rows), buf)
@@ -122,8 +122,8 @@ def export_traces(
     key = f"{project}/{epoch}/traces-{commit[:8]}"
 
     try:
-        import pyarrow as pa
-        import pyarrow.parquet as pq
+        import pyarrow as pa  # type: ignore[import-not-found]
+        import pyarrow.parquet as pq  # type: ignore[import-not-found]
 
         table = (
             pa.Table.from_pylist(rows)

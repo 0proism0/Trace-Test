@@ -277,6 +277,9 @@ class SQLiteTraceStore(TraceStore):
             # 合并轨迹一致）；blob 只含轨迹内容（P1.4：不含 outcome/duration）。
             universe_hash = hashlib.sha256(json.dumps(sorted(record.tests)).encode()).hexdigest()
             artifact_hashes = []
+            # 评审：发布清单 == 发布全集——先删本 commit 旧清单行，
+            # 已删除测试不得留在清单/导出中。
+            self.con.execute("DELETE FROM trace_manifest WHERE commit_hash = ?", (record.commit,))
             for tid, t in record.tests.items():
                 body = zlib.compress(
                     json.dumps(
@@ -304,7 +307,7 @@ class SQLiteTraceStore(TraceStore):
                 "run_plan, artifacts_json, schema_version, policy_version, "
                 "status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
-                    f"m-{record.commit[:8]}-{record.run_id or time.time_ns()}",
+                    mid := f"m-{record.commit[:8]}-{record.run_id or time.time_ns()}",
                     "default",
                     record.commit,
                     record.env_fingerprint,
@@ -318,7 +321,8 @@ class SQLiteTraceStore(TraceStore):
                     time.time_ns(),
                 ),
             )
-            self._write_trace_delta(record.commit)
+            self._write_manifest_entries(mid, record.commit)
+            self._write_trace_delta(record.commit, mid)
 
     def _store_raw_runs(self, record: TraceRecord, only: set[str] | None = None) -> None:
         """保存每次运行的原始轨迹。execution_id 幂等：同一 run 的重试不重复。"""
@@ -492,7 +496,7 @@ class SQLiteTraceStore(TraceStore):
                 "policy_version, status, created_at) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
-                    f"m-{commit[:8]}-{run_id or time.time_ns()}",
+                    mid := f"m-{commit[:8]}-{run_id or time.time_ns()}",
                     "default",
                     commit,
                     env_fingerprint,
@@ -506,34 +510,52 @@ class SQLiteTraceStore(TraceStore):
                     time.time_ns(),
                 ),
             )
-            self._write_trace_delta(commit)
+            self._write_manifest_entries(mid, commit)
+            self._write_trace_delta(commit, mid)
         return n
 
     def reconstruct_manifest(self, commit: str) -> dict[str, str]:
-        """从检查点 + delta 链重建清单。迭代实现 + 环检测（防御性）。"""
+        """从检查点 + delta 链重建清单。迭代实现 + 环检测（防御性）。
+        入参可以是 commit 或 manifest_id（父引用存的是 manifest_id）。"""
         chain = []
         seen = set()
         cur = commit
         while cur and cur not in seen:
             seen.add(cur)
-            m = self.con.execute(
-                "SELECT parent_commit, is_checkpoint FROM manifests "
-                "WHERE commit_hash = ? ORDER BY created_at DESC LIMIT 1",
-                (cur,),
-            ).fetchone()
+            if cur == commit:
+                m = self.con.execute(
+                    "SELECT parent_commit, is_checkpoint, commit_hash, manifest_id "
+                    "FROM manifests WHERE commit_hash = ? ORDER BY created_at DESC LIMIT 1",
+                    (cur,),
+                ).fetchone()
+                if m is None:
+                    m = self.con.execute(
+                        "SELECT parent_commit, is_checkpoint, commit_hash, manifest_id "
+                        "FROM manifests WHERE manifest_id = ?",
+                        (cur,),
+                    ).fetchone()
+            else:
+                m = self.con.execute(
+                    "SELECT parent_commit, is_checkpoint, commit_hash, manifest_id "
+                    "FROM manifests WHERE manifest_id = ?",
+                    (cur,),
+                ).fetchone()
             if m is None:
                 break
-            chain.append((cur, m[1]))
-            if m[1]:
-                break  # 检查点：停止
-            cur = m[0]
-        base: dict[str, str] = {}
-        for c, is_cp in reversed(chain):
+            parent, is_cp, commit_of_node, manifest_id_of_node = m
+            chain.append((manifest_id_of_node, commit_of_node, is_cp))
             if is_cp:
+                break
+            cur = parent
+        base: dict[str, str] = {}
+        for mid_node, c, is_cp in reversed(chain):
+            if is_cp:
+                # 检查点内容来自不可变 manifest_entries（不是会被覆盖的
+                # trace_manifest 热表）
                 base = dict(
                     self.con.execute(
-                        "SELECT test_id, blob_hash FROM trace_manifest WHERE commit_hash = ?",
-                        (c,),
+                        "SELECT test_id, blob_hash FROM manifest_entries WHERE manifest_id = ?",
+                        (mid_node,),
                     ).fetchall()
                 )
             else:
@@ -541,20 +563,40 @@ class SQLiteTraceStore(TraceStore):
                     "SELECT test_id, blob_hash FROM trace_delta WHERE commit_hash = ?",
                     (c,),
                 ).fetchall():
-                    base[tid] = bh
+                    if bh:
+                        base[tid] = bh
+                    else:
+                        base.pop(tid, None)  # 删除墓碑
         return base
 
-    def _write_trace_delta(self, commit: str) -> None:
+    def _write_manifest_entries(self, mid: str, commit: str) -> None:
+        """每次发布把完整清单写入不可变 manifest_entries（重构的权威来源，
+        不被后续发布覆盖——与可变的 trace_manifest 热表分离）。"""
+        with self.con:
+            for tid, bh in self.con.execute(
+                "SELECT test_id, blob_hash FROM trace_manifest WHERE commit_hash = ?",
+                (commit,),
+            ).fetchall():
+                self.con.execute(
+                    "INSERT OR REPLACE INTO manifest_entries VALUES (?, ?, ?)",
+                    (mid, tid, bh),
+                )
+
+    def _write_trace_delta(self, commit: str, mid: str) -> None:
         """P2.3：只记录相对父清单变化的条目；每第 10 个快照为检查点。
         父清单由重建函数沿 delta 链回溯，重构深度有界。"""
         # 父代际按 manifest 创建顺序（严格递增），不能用可变快照的墙钟
         # 时间——否则重复发布会形成 A<->B 环，重构栈溢出。
+        # 父代际 = 创建顺序上的前一个 manifest（可以是同一 commit 的
+        # 前一次发布；不排除同 commit，否则重复发布的重构链断裂）。
+        # 排除当前 manifest 自身（其 created_at 早于本次调用，否则
+        # parent = 自己，重构自环）
         prev = self.con.execute(
-            "SELECT commit_hash FROM manifests WHERE created_at < ? "
-            "AND commit_hash != ? ORDER BY created_at DESC LIMIT 1",
-            (time.time_ns(), commit),
+            "SELECT manifest_id FROM manifests WHERE created_at < ? "
+            "AND manifest_id != ? ORDER BY created_at DESC LIMIT 1",
+            (time.time_ns(), mid),
         ).fetchone()
-        parent = prev[0] if prev else None
+        parent = prev[0] if prev else None  # parent 存的是 manifest_id
         current = dict(
             self.con.execute(
                 "SELECT test_id, blob_hash FROM trace_manifest WHERE commit_hash = ?",
@@ -567,8 +609,15 @@ class SQLiteTraceStore(TraceStore):
             base = {}
         with self.con:
             self.con.execute(
-                "UPDATE manifests SET parent_commit = ?, is_checkpoint = ? WHERE commit_hash = ?",
-                (parent, 1 if not parent or self._snapshot_count(commit) % 10 == 0 else 0, commit),
+                "UPDATE manifests SET parent_commit = ?, is_checkpoint = ? WHERE manifest_id = ?",
+                (
+                    parent,
+                    # 检查点按创建顺序计数（不是字典序哈希比较！）
+                    # 当前 manifest 已被插入：计数需扣除自身，否则首个快照
+                    # 永远成不了检查点（评审实测重构返回空）
+                    1 if (self._manifest_count_before() - 1) % 10 == 0 else 0,
+                    mid,
+                ),
             )
             if parent:
                 for tid, bh in current.items():
@@ -577,10 +626,19 @@ class SQLiteTraceStore(TraceStore):
                             "INSERT OR REPLACE INTO trace_delta VALUES (?, ?, ?)",
                             (commit, tid, bh),
                         )
+                # 删除墓碑：父清单有而当前没有的测试，必须显式删除，
+                # 否则重构会复活已删除测试（评审）。
+                for tid in set(base) - set(current):
+                    self.con.execute(
+                        "INSERT OR REPLACE INTO trace_delta VALUES (?, ?, '')",
+                        (commit, tid),
+                    )
 
-    def _snapshot_count(self, commit: str) -> int:
+    def _manifest_count_before(self) -> int:
+        """已创建 manifest 数（检查点按创建顺序，不用字典序比较）。"""
         return self.con.execute(
-            "SELECT COUNT(*) FROM manifests WHERE commit_hash <= ?", (commit,)
+            "SELECT COUNT(*) FROM manifests WHERE created_at < ?",
+            (time.time_ns(),),
         ).fetchone()[0]
 
     def _ingest_single_blob(self, commit, tid, bh, body, trace, run_id) -> None:

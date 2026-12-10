@@ -103,6 +103,15 @@ CREATE TABLE IF NOT EXISTS string_dict (
     UNIQUE(kind, value)
 );
 
+-- 不可变发布清单条目（每次发布的完整 manifest；重构的权威来源，
+-- 不被后续发布覆盖——与可变的 trace_manifest 热表分离）
+CREATE TABLE IF NOT EXISTS manifest_entries (
+    manifest_id TEXT NOT NULL,
+    test_id     TEXT NOT NULL,
+    blob_hash   TEXT NOT NULL,
+    PRIMARY KEY (manifest_id, test_id)
+);
+
 -- 存储 delta（P2.3）：仅记录相对父快照变化的条目；检查点定期全量
 CREATE TABLE IF NOT EXISTS trace_delta (
     commit_hash TEXT NOT NULL,
@@ -137,7 +146,9 @@ CREATE TABLE IF NOT EXISTS manifests (
     schema_version          INTEGER NOT NULL,
     policy_version          TEXT NOT NULL,
     status                  TEXT NOT NULL,  -- pending|publishing|published|failed
-    created_at              REAL NOT NULL
+    created_at              REAL NOT NULL,
+    parent_commit           TEXT,           -- 父代际 manifest_id
+    is_checkpoint           INTEGER DEFAULT 0
 );
 
 -- 代际发布（P3.1）：读者只看到完整代际；崩溃可恢复
