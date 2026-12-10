@@ -186,7 +186,7 @@ def iter_chunk_records(run_dir: Path):
     """逐条产出 (nodeid, entry)——流式摄入的读取端（不构造完整记录）。"""
     for part in sorted(Path(run_dir).glob("*.json")):
         for nid, entry in json.loads(part.read_text()).items():
-            yield nid, entry
+            yield nid, entry  # noqa: UP028  (dict items unpacking is intentional)
 
 
 def run_and_stream(

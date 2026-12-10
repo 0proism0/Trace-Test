@@ -100,7 +100,7 @@ class LogisticModel:
             return loss, np.concatenate([grad_w, [grad_b]])
 
         try:
-            from scipy.optimize import minimize
+            from scipy.optimize import minimize  # type: ignore[import-not-found]
 
             result = minimize(
                 loss_and_grad,
@@ -127,7 +127,7 @@ class LogisticModel:
     def _sigmoid(self, xs: list[float]) -> float:
         z = self.bias + sum(w * v for w, v in zip(self.weights, xs))
         try:
-            from scipy.special import expit  # 数值稳定（评审）
+            from scipy.special import expit  # type: ignore[import-not-found]  # 数值稳定（评审）
 
             return float(expit(z))
         except ImportError:

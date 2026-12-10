@@ -111,7 +111,7 @@ def canary_detection_probability(n_skipped: int, n_failures: int, k: int) -> flo
     if k > n_skipped - n_failures:
         return 1.0  # 抽得比“不失败数”还多，必含失败
     try:
-        from scipy.stats import hypergeom
+        from scipy.stats import hypergeom  # type: ignore[import-not-found]
 
         return float(hypergeom.sf(0, n_skipped, n_failures, k))
     except ImportError:
@@ -149,7 +149,7 @@ def recall_lower_bound(caught: int, total_positives: int, alpha: float = 0.05) -
     if caught == 0:
         return 0.0
     try:
-        from scipy.special import betaincinv
+        from scipy.special import betaincinv  # type: ignore[import-not-found]
 
         return float(betaincinv(caught, total_positives - caught + 1, alpha))
     except ImportError:
@@ -181,6 +181,18 @@ def fisher_exact_greater(head_fail: int, head_pass: int, base_fail: int, base_pa
     n1 = head_fail + head_pass  # head 组总数
     if n == 0 or k == 0:
         return 1.0
+
+    try:
+        from scipy.stats import fisher_exact  # type: ignore[import-not-found]
+
+        return float(
+            fisher_exact(
+                [[head_fail, head_pass], [base_fail, base_pass]],
+                alternative="greater",
+            ).pvalue
+        )
+    except ImportError:
+        pass
 
     def log_comb(a: int, b: int) -> float:
         return math.lgamma(a + 1) - math.lgamma(b + 1) - math.lgamma(a - b + 1)
