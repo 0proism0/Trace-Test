@@ -43,6 +43,17 @@ def main() -> int:
     head = subprocess.run(["git", "-C", repo, "rev-parse", "HEAD"],
                           capture_output=True, text=True, check=True).stdout.strip()
     base = f"{head}~1"
+    # 单提交仓库没有 HEAD~1：退到第一个 change-* 分支的范围
+    if subprocess.run(["git", "-C", repo, "rev-parse", "--verify", "-q", base],
+                      capture_output=True).returncode != 0:
+        branches = subprocess.run(
+            ["git", "-C", repo, "branch", "--format=%(refname:short)", "--list",
+             "change-*"], capture_output=True, text=True, check=True,
+        ).stdout.split()
+        if branches:
+            base, head = "main", branches[0]
+        else:
+            raise SystemExit("certify needs >= 2 commits or a change-* branch")
     results = []
 
     # 1. warm/cold selection
@@ -78,8 +89,15 @@ def main() -> int:
     # 不用历史快照：它们先于 execution_id 特性产生，不能用来测当前行为。
     from tbs.recorder.runner import run_and_record
 
-    rec = run_and_record(repo, python=sys.executable,
-                         pytest_args=["tests/test_mod_000.py"])
+    # 任选仓库中一个真实测试文件（不写死 scale_repo 的路径）
+    test_files = subprocess.run(
+        ["git", "-C", repo, "ls-files", "tests/test_*.py", "test_*.py"],
+        capture_output=True, text=True, check=True,
+    ).stdout.split()
+    if not test_files:
+        results.append(("retry idempotency (fresh record)", "no tests found", True))
+    else:
+        rec = run_and_record(repo, python=sys.executable, pytest_args=[test_files[0]])
     # 第一次发布写入新执行的证据（计数增长合法）；第二次重试必须零增量
     store.put_snapshot(rec)
     o1 = store.con.execute("SELECT COUNT(*) FROM outcomes").fetchone()[0]

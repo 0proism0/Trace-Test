@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tbs"
-version = "0.1.0"
+version = "0.2.0"
 description = "Trace-Based Test Selector: run only the tests affected by a code change"
 requires-python = ">=3.11"
 dependencies = [

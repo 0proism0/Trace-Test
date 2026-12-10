@@ -28,7 +28,7 @@ def login(user_id: str, password: str) -> bool:
         db.update("users", user_id, {"attempts": 0})
         return True
     attempts = user["attempts"] + 1
-    locked = attempts >= MAX_LOGIN_ATTEMPTS
+    locked = attempts > MAX_LOGIN_ATTEMPTS
     db.update("users", user_id, {"attempts": attempts, "locked": locked})
     return False
 

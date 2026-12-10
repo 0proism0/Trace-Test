@@ -315,7 +315,7 @@ class SQLiteTraceStore(TraceStore):
                     record.schema_version,
                     "v2",
                     "published",
-                    time.time(),
+                    time.time_ns(),
                 ),
             )
             self._write_trace_delta(record.commit)
@@ -503,46 +503,56 @@ class SQLiteTraceStore(TraceStore):
                     SCHEMA_VERSION,
                     "v2",
                     "published",
-                    time.time(),
+                    time.time_ns(),
                 ),
             )
             self._write_trace_delta(commit)
         return n
 
     def reconstruct_manifest(self, commit: str) -> dict[str, str]:
-        """P2.3：从检查点 + delta 链重建某 commit 的完整清单。
-        重构深度由定期检查点有界。"""
-        m = self.con.execute(
-            "SELECT parent_commit, is_checkpoint FROM manifests "
-            "WHERE commit_hash = ? ORDER BY created_at DESC LIMIT 1",
-            (commit,),
-        ).fetchone()
-        if m is None:
-            return {}
-        if m[1]:
-            return dict(
-                self.con.execute(
-                    "SELECT test_id, blob_hash FROM trace_manifest WHERE commit_hash = ?",
-                    (commit,),
-                ).fetchall()
-            )
-        parent = m[0]
-        base = self.reconstruct_manifest(parent) if parent else {}
-        for tid, bh in self.con.execute(
-            "SELECT test_id, blob_hash FROM trace_delta WHERE commit_hash = ?",
-            (commit,),
-        ).fetchall():
-            base[tid] = bh
+        """从检查点 + delta 链重建清单。迭代实现 + 环检测（防御性）。"""
+        chain = []
+        seen = set()
+        cur = commit
+        while cur and cur not in seen:
+            seen.add(cur)
+            m = self.con.execute(
+                "SELECT parent_commit, is_checkpoint FROM manifests "
+                "WHERE commit_hash = ? ORDER BY created_at DESC LIMIT 1",
+                (cur,),
+            ).fetchone()
+            if m is None:
+                break
+            chain.append((cur, m[1]))
+            if m[1]:
+                break  # 检查点：停止
+            cur = m[0]
+        base: dict[str, str] = {}
+        for c, is_cp in reversed(chain):
+            if is_cp:
+                base = dict(
+                    self.con.execute(
+                        "SELECT test_id, blob_hash FROM trace_manifest WHERE commit_hash = ?",
+                        (c,),
+                    ).fetchall()
+                )
+            else:
+                for tid, bh in self.con.execute(
+                    "SELECT test_id, blob_hash FROM trace_delta WHERE commit_hash = ?",
+                    (c,),
+                ).fetchall():
+                    base[tid] = bh
         return base
 
     def _write_trace_delta(self, commit: str) -> None:
         """P2.3：只记录相对父清单变化的条目；每第 10 个快照为检查点。
         父清单由重建函数沿 delta 链回溯，重构深度有界。"""
+        # 父代际按 manifest 创建顺序（严格递增），不能用可变快照的墙钟
+        # 时间——否则重复发布会形成 A<->B 环，重构栈溢出。
         prev = self.con.execute(
-            "SELECT commit_hash FROM snapshots WHERE recorded_at < ("
-            "SELECT recorded_at FROM snapshots WHERE commit_hash = ?) "
-            "ORDER BY recorded_at DESC LIMIT 1",
-            (commit,),
+            "SELECT commit_hash FROM manifests WHERE created_at < ? "
+            "AND commit_hash != ? ORDER BY created_at DESC LIMIT 1",
+            (time.time_ns(), commit),
         ).fetchone()
         parent = prev[0] if prev else None
         current = dict(
