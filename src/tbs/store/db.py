@@ -89,6 +89,20 @@ class SQLiteTraceStore(TraceStore):
             vcols = {r[1] for r in self.con.execute("PRAGMA table_info(snapshot_versions)")}
             if "run_id" not in vcols:
                 self.con.execute("ALTER TABLE snapshot_versions ADD COLUMN run_id TEXT")
+            dcols = {r[1] for r in self.con.execute("PRAGMA table_info(trace_delta)")}
+            if "manifest_id" not in dcols:
+                # 评审：旧三列表必须迁移，否则写入报 4 values supplied
+                self.con.execute("ALTER TABLE trace_delta ADD COLUMN manifest_id TEXT")
+                self.con.execute(
+                    "UPDATE trace_delta SET manifest_id = commit_hash WHERE manifest_id IS NULL"
+                )
+            dcols = {r[1] for r in self.con.execute("PRAGMA table_info(trace_delta)")}
+            if "manifest_id" not in dcols:
+                # 评审：旧三列表必须迁移，否则写入报 4 values supplied
+                self.con.execute("ALTER TABLE trace_delta ADD COLUMN manifest_id TEXT")
+                self.con.execute(
+                    "UPDATE trace_delta SET manifest_id = commit_hash WHERE manifest_id IS NULL"
+                )
             mcols = {r[1] for r in self.con.execute("PRAGMA table_info(manifests)")}
             if "parent_commit" not in mcols:
                 self.con.execute("ALTER TABLE manifests ADD COLUMN parent_commit TEXT")
@@ -322,7 +336,8 @@ class SQLiteTraceStore(TraceStore):
                 ),
             )
             self._write_manifest_entries(mid, record.commit)
-            self._write_trace_delta(record.commit, mid)
+            newly = self.con.execute("SELECT changes()").fetchone()[0] == 1
+            self._write_trace_delta(record.commit, mid, newly_published=newly)
 
     def _store_raw_runs(self, record: TraceRecord, only: set[str] | None = None) -> None:
         """保存每次运行的原始轨迹。execution_id 幂等：同一 run 的重试不重复。"""
@@ -511,7 +526,8 @@ class SQLiteTraceStore(TraceStore):
                 ),
             )
             self._write_manifest_entries(mid, commit)
-            self._write_trace_delta(commit, mid)
+            newly = self.con.execute("SELECT changes()").fetchone()[0] == 1
+            self._write_trace_delta(commit, mid, newly_published=newly)
         return n
 
     def reconstruct_manifest(self, commit: str) -> dict[str, str]:
@@ -582,7 +598,7 @@ class SQLiteTraceStore(TraceStore):
                     (mid, tid, bh),
                 )
 
-    def _write_trace_delta(self, commit: str, mid: str) -> None:
+    def _write_trace_delta(self, commit: str, mid: str, newly_published: bool = True) -> None:
         """P2.3：只记录相对父清单变化的条目；每第 10 个快照为检查点。
         父清单由重建函数沿 delta 链回溯，重构深度有界。"""
         # 父代际按 manifest 创建顺序（严格递增），不能用可变快照的墙钟
