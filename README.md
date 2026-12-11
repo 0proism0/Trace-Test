@@ -1,7 +1,7 @@
 # tbs — Trace-Based Test Selector
 
-Run only the tests affected by a code change. Built following [PLAN.md](PLAN.md)
-(Phase 1 MVP complete — see [docs/phase1-retro.md](docs/phase1-retro.md)).
+Run only the tests affected by a code change, with a safety instrument that
+proves it doesn't silently skip failing tests.
 
 **Kill switch:** if anything seems wrong, just run `pytest`. `tbs` only ever
 *selects* tests; when in doubt it falls back to a full run.
@@ -9,19 +9,22 @@ Run only the tests affected by a code change. Built following [PLAN.md](PLAN.md)
 ## How it works
 
 1. **Record** — `tbs record` runs your suite with per-test coverage and stores
-   `{test → files/lines executed}` in `.tbs/traces.db` (SQLite).
-2. **Select** — `tbs select base..head` diffs the change, classifies changed
-   files (code / test / config / unknown), and intersects with traces.
+   traces (files/lines/symbols each test executes + files it reads) in
+   `.tbs/traces.db` (SQLite; Postgres optional via `TBS_PG_DSN`).
+2. **Select** — `tbs select base..head` computes a semantic diff of the change
+   (AST symbol-level, not just text) and intersects it with traces.
+   Comment-only changes select nothing. Config-file changes select only the
+   tests recorded reading them.
 3. **Run** — `tbs run base..head` executes exactly the selected tests.
 
-Conservative rules guard the blind spots: config changes, deletions, renames,
-import-time-only files, stale traces, or environment changes all widen the
-selection (up to a full run). ~5% of skipped tests run anyway as **canaries**.
+Safety rules widen selection whenever information is missing (deletions,
+renames, import-time code, stale traces, environment changes). A sample of
+skipped tests runs anyway as **canaries**.
 
 ## Quick start
 
 ```bash
-pip install -e .
+pip install -e ".[dev]"
 cd your-project
 tbs record                      # once, on main (re-run after merges)
 tbs select main..my-branch      # what would run?
@@ -29,50 +32,47 @@ tbs select main..my-branch --explain   # ...and why
 tbs run main..my-branch         # run just those
 tbs run main                    # uncommitted changes (working tree)
 tbs run                         # uncommitted changes vs HEAD
-tbs record --pytest-args="-n 4"  # parallel recording (pytest-xdist)
 ```
-
-## Development
-
-```bash
-pip install -e ".[dev]"         # includes pytest-xdist, ruff, mypy
-python -m pytest tests          # full suite incl. the planted-regression gate
-ruff check src tests            # lint
-ruff format --check src tests   # formatting
-mypy src --ignore-missing-imports
-python -m build                 # wheel includes schema.sql (package-data)
-```
-
-The gate (`tests/integration/test_planted_regressions.py`) replays 10 planted
-regression branches in `tests/fixtures/demo_project` and fails if the selector
-would miss any known failure. It must always pass.
-
-## What it does today
-
-- **Symbol-level selection** — comment-only diffs select nothing; a
-  one-function change selects only the tests that execute it. Config-file
-  changes select only the tests recorded reading them.
-- **Works on uncommitted changes** (`tbs run`), committed ranges, and
-  parallel suites (`--pytest-args="-n 4"`).
-- **Safety instrumentation** — audits, canaries, flaky-test quarantine, and a
-  statistical false-skip bound (`tbs stats --risk`). Validated on 15 planted
-  regressions, 40 mutations, and Flask 3.1.3 (490 tests, 91–95% savings,
-  zero misses).
-- **ML failure prediction in shadow mode** — `tbs train` / `tbs predict`;
-  the model ranks tests but never decides what to skip.
-- **Scales with your history** — deep-history selection in ~0.4s, ~1MB per
-  800-test snapshot, `tbs prune` retention. See
-  [scale report](docs/scale-report.md).
-- **Scale-out recording** — `tbs record --delta` (incremental, seconds per
-  merge) and `--shard K/N` (parallel workers); optional Postgres backend via
-  `TBS_PG_DSN`. See the [GB-scale playbook](docs/gb-scale-playbook.md).
-
-Engineering notes and measurement reports live in [docs/](docs/).
 
 ## More commands
 
 ```bash
 tbs record --repeat 5     # union traces + stability measurement
+tbs record --delta        # incremental: re-record only affected tests
+tbs record --shard 1/4    # record one of four shards (publishes only when complete)
+tbs record --stream       # streaming ingestion, bounded memory
+tbs record --pytest-args="-n 4"   # parallel recording (pytest-xdist)
+
 tbs audit main..branch    # full run vs selection: record false skips
 tbs stats                 # risk bound, flaky quarantine, trace volatility
+tbs replay                # re-run current policy over audited history
+tbs train                 # train the shadow-mode failure predictor
+tbs predict main..branch  # shadow-mode ML ranking (never decides)
+tbs prune --keep 10       # history retention
+tbs select --lazy main..branch  # select via SQL indexes (no snapshot JSON)
 ```
+
+## Validation
+
+- **149+ tests** including a planted-regression gate (15 branches + 40
+  mutations; zero misses).
+- **Flask 3.1.3** (490 tests): 91–95% selection savings, zero misses after
+  post-mortem 0001.
+- 8000-test synthetic repo: selection ~0.1–0.4 s even 95 commits deep,
+  store ~1 MB/snapshot.
+- `scripts/certify.py` produces a measured acceptance report (selection
+  latency, lazy/eager parity, backup/restore identity, retry idempotency).
+
+## Documentation
+
+- [docs/INDEX.md](docs/INDEX.md) — full documentation index
+- [PLAN.md](PLAN.md) — original research plan
+- [AGENTS.md](AGENTS.md) — build/test conventions and hard-won lessons
+- [CHANGELOG.md](CHANGELOG.md)
+
+## What it is not
+
+- Not a test runner: it orchestrates pytest, it doesn't replace it.
+- Not ML-decided skipping: the model only ranks (shadow mode).
+- Not yet TB-certified: protocol components exist; real TB certification
+  requires a real TB environment.
