@@ -114,10 +114,11 @@ CREATE TABLE IF NOT EXISTS manifest_entries (
 
 -- 存储 delta（P2.3）：仅记录相对父快照变化的条目；检查点定期全量
 CREATE TABLE IF NOT EXISTS trace_delta (
+    manifest_id TEXT NOT NULL,   -- 不可变代际标识（评审：不能用 commit 键，会被后代覆盖）
     commit_hash TEXT NOT NULL,
     test_id     TEXT NOT NULL,
     blob_hash   TEXT NOT NULL,
-    PRIMARY KEY (commit_hash, test_id)
+    PRIMARY KEY (manifest_id, test_id)
 );
 
 -- 内容寻址 trace 制品（TB 阶段）：不变轨迹不重复写入；

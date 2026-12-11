@@ -560,8 +560,8 @@ class SQLiteTraceStore(TraceStore):
                 )
             else:
                 for tid, bh in self.con.execute(
-                    "SELECT test_id, blob_hash FROM trace_delta WHERE commit_hash = ?",
-                    (c,),
+                    "SELECT test_id, blob_hash FROM trace_delta WHERE manifest_id = ?",
+                    (mid_node,),
                 ).fetchall():
                     if bh:
                         base[tid] = bh
@@ -623,15 +623,15 @@ class SQLiteTraceStore(TraceStore):
                 for tid, bh in current.items():
                     if base.get(tid) != bh:
                         self.con.execute(
-                            "INSERT OR REPLACE INTO trace_delta VALUES (?, ?, ?)",
-                            (commit, tid, bh),
+                            "INSERT OR REPLACE INTO trace_delta VALUES (?, ?, ?, ?)",
+                            (mid, commit, tid, bh),
                         )
                 # 删除墓碑：父清单有而当前没有的测试，必须显式删除，
                 # 否则重构会复活已删除测试（评审）。
                 for tid in set(base) - set(current):
                     self.con.execute(
-                        "INSERT OR REPLACE INTO trace_delta VALUES (?, ?, '')",
-                        (commit, tid),
+                        "INSERT OR REPLACE INTO trace_delta VALUES (?, ?, ?, '')",
+                        (mid, commit, tid),
                     )
 
     def _manifest_count_before(self) -> int:
