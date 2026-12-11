@@ -315,7 +315,7 @@ class SQLiteTraceStore(TraceStore):
                     "INSERT OR REPLACE INTO trace_manifest VALUES (?, ?, ?)",
                     (record.commit, tid, blob_hash),
                 )
-            self.con.execute(
+            cur = self.con.execute(
                 "INSERT OR IGNORE INTO manifests (manifest_id, project_id, commit_hash, "
                 "environment_hash, collection_manifest_hash, test_universe_hash, "
                 "run_plan, artifacts_json, schema_version, policy_version, "
@@ -336,7 +336,7 @@ class SQLiteTraceStore(TraceStore):
                 ),
             )
             self._write_manifest_entries(mid, record.commit)
-            newly = self.con.execute("SELECT changes()").fetchone()[0] == 1
+            newly = cur.rowcount == 1  # 直接从 manifest 插入游标判定
             self._write_trace_delta(record.commit, mid, newly_published=newly)
 
     def _store_raw_runs(self, record: TraceRecord, only: set[str] | None = None) -> None:
@@ -504,7 +504,7 @@ class SQLiteTraceStore(TraceStore):
             )
             self._write_indexes(commit, by_file, by_sym, by_dep, universe)
             universe_hash = hashlib.sha256(json.dumps(sorted(universe)).encode()).hexdigest()
-            self.con.execute(
+            cur = self.con.execute(
                 "INSERT OR IGNORE INTO manifests (manifest_id, project_id, "
                 "commit_hash, environment_hash, collection_manifest_hash, "
                 "test_universe_hash, run_plan, artifacts_json, schema_version, "
@@ -526,7 +526,7 @@ class SQLiteTraceStore(TraceStore):
                 ),
             )
             self._write_manifest_entries(mid, commit)
-            newly = self.con.execute("SELECT changes()").fetchone()[0] == 1
+            newly = cur.rowcount == 1  # 直接从 manifest 插入游标判定
             self._write_trace_delta(commit, mid, newly_published=newly)
         return n
 
@@ -607,6 +607,13 @@ class SQLiteTraceStore(TraceStore):
         # 前一次发布；不排除同 commit，否则重复发布的重构链断裂）。
         # 排除当前 manifest 自身（其 created_at 早于本次调用，否则
         # parent = 自己，重构自环）
+        # 评审：只有真正的新发布才分配父代际。重试旧 manifest 直接返回，
+        # 不改写 parent、不重置 checkpoint（此前守卫行从未落到函数体）。
+        if not newly_published:
+            return
+        # 评审：只有真正的新发布才分配父代际。重试旧 manifest 直接返回。
+        if not newly_published:
+            return
         prev = self.con.execute(
             "SELECT manifest_id FROM manifests WHERE created_at < ? "
             "AND manifest_id != ? ORDER BY created_at DESC LIMIT 1",
@@ -639,7 +646,9 @@ class SQLiteTraceStore(TraceStore):
                 for tid, bh in current.items():
                     if base.get(tid) != bh:
                         self.con.execute(
-                            "INSERT OR REPLACE INTO trace_delta VALUES (?, ?, ?, ?)",
+                            "INSERT OR REPLACE INTO trace_delta "
+                            "(manifest_id, commit_hash, test_id, blob_hash) "
+                            "VALUES (?, ?, ?, ?)",
                             (mid, commit, tid, bh),
                         )
                 # 删除墓碑：父清单有而当前没有的测试，必须显式删除，
