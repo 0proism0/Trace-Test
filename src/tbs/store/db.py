@@ -91,11 +91,21 @@ class SQLiteTraceStore(TraceStore):
                 self.con.execute("ALTER TABLE snapshot_versions ADD COLUMN run_id TEXT")
             dcols = {r[1] for r in self.con.execute("PRAGMA table_info(trace_delta)")}
             if "manifest_id" not in dcols:
-                # 评审：旧三列表必须迁移，否则写入报 4 values supplied
-                self.con.execute("ALTER TABLE trace_delta ADD COLUMN manifest_id TEXT")
-                self.con.execute(
-                    "UPDATE trace_delta SET manifest_id = commit_hash WHERE manifest_id IS NULL"
-                )
+                # 评审：只追加列不够——旧主键按 commit 塌缩代际且位置插入
+                # 会写错列。重建为新主键表并显式列名拷贝。
+                self.con.executescript("""
+                    CREATE TABLE trace_delta_new (
+                        manifest_id TEXT NOT NULL,
+                        commit_hash TEXT NOT NULL,
+                        test_id TEXT NOT NULL,
+                        blob_hash TEXT NOT NULL,
+                        PRIMARY KEY (manifest_id, test_id)
+                    );
+                    INSERT INTO trace_delta_new (manifest_id, commit_hash, test_id, blob_hash)
+                        SELECT commit_hash, commit_hash, test_id, blob_hash FROM trace_delta;
+                    DROP TABLE trace_delta;
+                    ALTER TABLE trace_delta_new RENAME TO trace_delta;
+                """)
             dcols = {r[1] for r in self.con.execute("PRAGMA table_info(trace_delta)")}
             if "manifest_id" not in dcols:
                 # 评审：旧三列表必须迁移，否则写入报 4 values supplied
@@ -315,13 +325,20 @@ class SQLiteTraceStore(TraceStore):
                     "INSERT OR REPLACE INTO trace_manifest VALUES (?, ?, ?)",
                     (record.commit, tid, blob_hash),
                 )
+            mid = f"m-{record.commit[:8]}-{record.run_id or time.time_ns()}"
+            # 评审：重试携带冲突内容时拒绝（manifest 已存在但全集不同）
+            existing = self.con.execute(
+                "SELECT test_universe_hash FROM manifests WHERE manifest_id = ?", (mid,)
+            ).fetchone()
+            if existing and existing[0] != universe_hash:
+                raise ValueError(f"retry with conflicting content for manifest {mid}")
             cur = self.con.execute(
                 "INSERT OR IGNORE INTO manifests (manifest_id, project_id, commit_hash, "
                 "environment_hash, collection_manifest_hash, test_universe_hash, "
                 "run_plan, artifacts_json, schema_version, policy_version, "
                 "status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
-                    mid := f"m-{record.commit[:8]}-{record.run_id or time.time_ns()}",
+                    mid,
                     "default",
                     record.commit,
                     record.env_fingerprint,
@@ -335,7 +352,8 @@ class SQLiteTraceStore(TraceStore):
                     time.time_ns(),
                 ),
             )
-            self._write_manifest_entries(mid, record.commit)
+            if cur.rowcount == 1:  # 只有新发布才写不可变清单条目
+                self._write_manifest_entries(mid, record.commit)
             newly = cur.rowcount == 1  # 直接从 manifest 插入游标判定
             self._write_trace_delta(record.commit, mid, newly_published=newly)
 
@@ -504,6 +522,7 @@ class SQLiteTraceStore(TraceStore):
             )
             self._write_indexes(commit, by_file, by_sym, by_dep, universe)
             universe_hash = hashlib.sha256(json.dumps(sorted(universe)).encode()).hexdigest()
+            mid = f"m-{commit[:8]}-{run_id or time.time_ns()}"
             cur = self.con.execute(
                 "INSERT OR IGNORE INTO manifests (manifest_id, project_id, "
                 "commit_hash, environment_hash, collection_manifest_hash, "
@@ -511,7 +530,7 @@ class SQLiteTraceStore(TraceStore):
                 "policy_version, status, created_at) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
-                    mid := f"m-{commit[:8]}-{run_id or time.time_ns()}",
+                    mid,
                     "default",
                     commit,
                     env_fingerprint,
@@ -525,7 +544,8 @@ class SQLiteTraceStore(TraceStore):
                     time.time_ns(),
                 ),
             )
-            self._write_manifest_entries(mid, commit)
+            if cur.rowcount == 1:  # 只有新发布才写不可变清单条目
+                self._write_manifest_entries(mid, commit)
             newly = cur.rowcount == 1  # 直接从 manifest 插入游标判定
             self._write_trace_delta(commit, mid, newly_published=newly)
         return n
