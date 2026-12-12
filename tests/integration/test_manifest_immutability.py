@@ -23,7 +23,7 @@ def test_older_generation_reconstruction_is_immutable(tmp_path):
     mid1 = store.con.execute(
         "SELECT manifest_id FROM manifests ORDER BY created_at LIMIT 1"
     ).fetchone()[0]
-    m1 = store.reconstruct_manifest(mid1)
+    store.reconstruct_manifest(mid1)
 
     # m2: f ∪ g（给现存测试加一个新符号）
     rec2 = run_and_record(str(FIXTURE), python=sys.executable)

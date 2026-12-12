@@ -90,7 +90,13 @@ class SQLiteTraceStore(TraceStore):
             if "run_id" not in vcols:
                 self.con.execute("ALTER TABLE snapshot_versions ADD COLUMN run_id TEXT")
             dcols = {r[1] for r in self.con.execute("PRAGMA table_info(trace_delta)")}
-            if "manifest_id" not in dcols:
+            # 评审：必须检查真实主键，不能只查列是否存在——中间态数据库
+            # 已有 manifest_id 列但旧主键仍在，需要同样重建。
+            pk_cols: list[str] = []
+            for idx in self.con.execute("PRAGMA index_list(trace_delta)"):
+                for col in self.con.execute(f"PRAGMA index_info({idx[1]})"):
+                    pk_cols.append(col[2])
+            if "manifest_id" not in pk_cols:
                 # 评审：只追加列不够——旧主键按 commit 塌缩代际且位置插入
                 # 会写错列。重建为新主键表并显式列名拷贝。
                 self.con.executescript("""
@@ -190,6 +196,13 @@ class SQLiteTraceStore(TraceStore):
         delta 继承的快照传 executed=set() 或仅含新录测试的子集，
         防止继承记录被当成独立执行证据。
         """
+        self._conflict_check(
+            sorted(record.tests),
+            _artifact_hashes_of(record),
+            record.env_fingerprint,
+            record.schema_version,
+            f"m-{record.commit[:8]}-{record.run_id or time.time_ns()}",
+        )
         fresh = set(record.tests) if executed is None else executed
         existing = self.get_snapshot(record.commit)
         # 不可变版本（评审：审计引用固定快照版本，不覆盖历史）
@@ -357,6 +370,30 @@ class SQLiteTraceStore(TraceStore):
             newly = cur.rowcount == 1  # 直接从 manifest 插入游标判定
             self._write_trace_delta(record.commit, mid, newly_published=newly)
 
+    def _conflict_check(
+        self, test_ids: list[str], artifacts: list[str], env_fp: str, schema_version: int, mid: str
+    ) -> None:
+        """评审：重试/冲突检测必须在任何热写之前完成，且比较内容不止
+        全集哈希——制品哈希集合、环境指纹、schema/policy 版本全部参与。"""
+        universe_hash = hashlib.sha256(json.dumps(sorted(test_ids)).encode()).hexdigest()
+        artifacts = list(artifacts)
+        row = self.con.execute(
+            "SELECT test_universe_hash, artifacts_json, environment_hash, "
+            "schema_version FROM manifests WHERE manifest_id = ?",
+            (mid,),
+        ).fetchone()
+        if row is None:
+            return
+        uh, aj, env, sv = row
+        if uh != universe_hash:
+            raise ValueError(f"retry with conflicting universe for manifest {mid}")
+        if set(json.loads(aj)) != set(artifacts):
+            raise ValueError(f"retry with conflicting trace artifacts for manifest {mid}")
+        if env != env_fp:
+            raise ValueError(f"retry with conflicting environment for manifest {mid}")
+        if sv != schema_version:
+            raise ValueError(f"retry with conflicting schema version for manifest {mid}")
+
     def _store_raw_runs(self, record: TraceRecord, only: set[str] | None = None) -> None:
         """保存每次运行的原始轨迹。execution_id 幂等：同一 run 的重试不重复。"""
         for t in record.tests.values():
@@ -523,6 +560,7 @@ class SQLiteTraceStore(TraceStore):
             self._write_indexes(commit, by_file, by_sym, by_dep, universe)
             universe_hash = hashlib.sha256(json.dumps(sorted(universe)).encode()).hexdigest()
             mid = f"m-{commit[:8]}-{run_id or time.time_ns()}"
+            self._conflict_check(universe, artifact_hashes, env_fingerprint, SCHEMA_VERSION, mid)
             cur = self.con.execute(
                 "INSERT OR IGNORE INTO manifests (manifest_id, project_id, "
                 "commit_hash, environment_hash, collection_manifest_hash, "
@@ -1374,3 +1412,20 @@ def _union_records(old: TraceRecord, new: TraceRecord) -> TraceRecord:
         if tid not in merged.tests:
             merged.tests[tid] = o
     return merged
+
+
+def _artifact_hashes_of(record: TraceRecord) -> list[str]:
+    out = []
+    for t in record.tests.values():
+        body = zlib.compress(
+            json.dumps(
+                {
+                    "coverage": t.coverage,
+                    "symbols": t.symbols,
+                    "file_deps": t.file_deps,
+                },
+                sort_keys=True,
+            ).encode()
+        )
+        out.append(hashlib.sha256(body).hexdigest())
+    return out
