@@ -24,21 +24,11 @@ jobs:
           key: tbs-traces-${{ github.base_ref }}
           restore-keys: tbs-traces-
       - name: Run affected tests
-        run: |
-          if [ -d .tbs ] && tbs select "origin/${{ github.base_ref }}..HEAD" > /tmp/sel.txt; then
-            if [ -s /tmp/sel.txt ]; then
-              python -m pytest $(cat /tmp/sel.txt | tr '\n' ' ')
-            else
-              echo "no tests affected (plus canaries handled by tbs run)"
-            fi
-          else
-            echo "no trace store yet -> full run"
-            python -m pytest
-          fi
+        run: tbs run "origin/${{ github.base_ref }}..HEAD"
 ```
 
-(Simpler variant: just `tbs run "origin/base..HEAD"` — it falls back to a
-full run automatically when there is no store or anything is stale.)
+`tbs run` falls back to a full run automatically when there is no store or
+anything is stale.
 
 ## 2. Post-merge job on main — refresh traces + outcomes
 

@@ -3,8 +3,8 @@
 ## Phase 4：分析与保留
 
 ### 历史 ML
-- 回放现在**消费保存的 worktree patch**：`parse_unified_patch` 从审计
-  存档重建 diff，历史工作区可精确回放，不再依赖已不存在的现场。
+- 回放与训练共同消费保存的 worktree patch：在 base 的隔离临时 worktree
+  中应用补丁并重建 diff，保留新增/删除/重命名，不读取当前工作区。
 - `export_features`：训练特征（含 audit 分组、标签、全部特征列）导出为
   Parquet（pyarrow 可用时）或 NDJSON+gzip。
 
@@ -12,7 +12,8 @@
 - `prune_outcomes`：按龄清理，**审计引用的行（audit_id 非空）被 pin**，
   不被回收；
 - `prune_chunks`：本地 chunk 文件独立过期；
-- `collect_unreferenced_blobs`：GC 只针对无 manifest 引用的对象；
+- `collect_unreferenced_blobs`：仅列出不被热清单、不可变 entries、历史
+  delta 或显式 pin 引用的候选；物理 GC 仍未默认启用；
 - 诚实限制：`trace_runs` 目前没有可靠时间列，按龄清理暂不启用
   （返回 0，文档注明需要补时间列）。
 
@@ -33,14 +34,15 @@
 
 ## 验证
 
-143 tests passed, 1 skipped (PG)；ruff + mypy 全部通过。
+当前验证以服务内单元/集成测试与 `scripts/certify.py` 为准；历史测试
+计数不是持续有效的验收声明。
 
-## 路线图全景（最终状态）
+## 路线图全景（本地协议原型）
 
 | 阶段 | 状态 |
 |---|---|
 | Phase 1 正确性（录制器/幂等/manifest/内容分离） | ✅ 实现 + 测试 |
-| Phase 2 单机 TB 基础（流式摄入/整型索引/delta/增量 Git） | ✅ 实现 + 测试 |
-| Phase 3 安全扩展（代际发布/对象存储/协调协议） | ✅ 实现 + 测试 |
+| Phase 2 单机扩展（原子流式摄入/索引/delta/增量 Git） | ✅ 本地实现 + 测试；TB 有界内存未认证 |
+| Phase 3 扩展协议（独立代际协议/对象存储/协调） | ✅ 本地原型；读者路由与多写者未接入 |
 | Phase 4 分析与保留 | ✅ 实现 + 测试 |
 | Phase 5 认证 | ✅ 认证脚本 + 规模仓库实测；真实 TB 认证需真实环境 |

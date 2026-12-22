@@ -22,6 +22,9 @@ python -m build                  # wheel must include tbs/store/schema.sql
                                  # (setuptools package-data — do not remove)
 ```
 
+GitHub Actions runs these service-free checks in `.github/workflows/ci.yml`.
+Live PostgreSQL and scale certification remain opt-in/manual.
+
 ## Acceptance criteria after any statistics/recording change
 
 Run the full pipeline, not just unit tests:
@@ -40,9 +43,10 @@ result means the raw scores were computed after enabling calibration).
 
 - `src/tbs/diff/` — git diff parsing, AST symbol tables, static reference index
 - `src/tbs/recorder/` — per-test coverage plugin (shared collector!),
-  delta/shard recording, streaming ingestion
-- `src/tbs/store/` — SQLite store (+ experimental Postgres in pg.py),
-  publication generations, retention, object storage
+  clean-worktree full/delta/shard recording, atomic streaming ingestion
+- `src/tbs/store/` — SQLite store (+ experimental direct-store Postgres in
+  pg.py; CLI use is gated), publication-generation protocol prototype,
+  reference-aware retention, content-addressed object storage
 - `src/tbs/select/engine.py` — rule-based selection (R1–R7 + canaries + lazy)
 - `src/tbs/predict/` — shadow-only ML (features, logistic model, train, replay)
 - `tests/fixtures/demo_project/` — 45-test app with planted regression branches
@@ -66,10 +70,17 @@ result means the raw scores were computed after enabling calibration).
 5. **Every execution exactly once**: execution_id = run_id:test_id with
    partial unique indexes; pending shards record evidence but are never
    selectable.
-6. **When editing this codebase**: ruff format first, verify each edit
-   landed (StrReplaceFile can silently fail on reformatted text), and re-run
-   the full suite after merges — integration tests catch lifecycle bugs that
-   unit tests miss.
+7. **Recording identity**: snapshot-publishing record/delta/shard/stream
+   requires a clean worktree and an expected test universe. Dirty WORKTREE
+   audits are allowed but publish outcomes only, never selectable snapshots.
+   Use the same `--python` for recording, selection, and execution.
+8. **Streaming**: one lock + one transaction covers the whole attempt; NULL
+   snapshots reconstruct from immutable generations, never pending hot writes.
+   The current implementation is experimental and not a TB-scale bounded-memory
+   certification.
+9. **When editing this codebase**: ruff format first, verify each edit landed
+   (StrReplaceFile can silently fail on reformatted text), and re-run the full
+   suite after merges — integration tests catch lifecycle bugs unit tests miss.
 
 ## Git / push
 
@@ -82,5 +93,8 @@ result means the raw scores were computed after enabling calibration).
 ## What is NOT done (do not claim otherwise)
 
 - Real TB-scale deployment, Parquet-at-scale, multi-writer server
-  coordination, and a live-PostgreSQL integration test (needs TBS_PG_DSN).
+  coordination, PostgreSQL CLI compatibility, and live-PostgreSQL integration
+  (the direct-store round trip still needs TBS_PG_DSN).
+- End-to-end generation-based reader visibility and bounded retention of all
+  immutable manifests/deltas/blobs.
 - ML promotion beyond shadow mode (gated on real audit history volume).

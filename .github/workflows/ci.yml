@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install project and checks
+        run: python -m pip install -e ".[dev]" build
+      - name: Lint
+        run: |
+          ruff check src tests
+          ruff format --check src tests
+      - name: Type check
+        run: mypy src --ignore-missing-imports
+      - name: Test
+        run: python -m pytest tests
+      - name: Build and inspect wheel
+        run: |
+          python -m build
+          python - <<'PY'
+          from pathlib import Path
+          from zipfile import ZipFile
+          wheel = max(Path("dist").glob("tbs-*.whl"), key=lambda p: p.stat().st_mtime)
+          with ZipFile(wheel) as z:
+              assert "tbs/store/schema.sql" in z.namelist()
+          PY

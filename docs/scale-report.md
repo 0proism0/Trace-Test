@@ -12,7 +12,7 @@ semantic changes per commit (function bodies, not comments).
 | 2 | Selection scanned all N tests **per changed file/symbol** | Inverted indexes (file/symbol/dep/testfile → tests) built once per selection |
 | 3 | One `git show` subprocess **per file** (index build + semantic diffs) | Batched `git cat-file --batch`: whole index in 1 call; changed sources prefetched in 2 calls |
 | 4 | Store bloat: full JSON record duplicated into SQL, per-(test,file) rows | zlib-compressed records; new `trace_files` table = one row per (commit, file) with compressed test-id sets |
-| 5 | Unbounded history growth | `tbs prune --keep N` deletes old snapshots (outcomes preserved) |
+| 5 | Hot snapshot history growth | `tbs prune --keep N` deletes hot snapshots/indexes/manifests (outcomes and immutable generation history preserved) |
 
 ## Numbers: before → after
 
@@ -34,10 +34,15 @@ start/stop; see docs/improvements-batch.md #5).
 - 20-module change: 116/800 (14.5%)
 - 95-commit-deep diff (every module changed): 401/800 (50% — genuinely wide)
 
-## Honest extrapolation
+## Historical scope and retention boundary
 
-At ~0.9 MB/snapshot, a 10,000-test suite ≈ 11 MB/snapshot; `tbs prune
---keep 10` bounds a repo at ~110 MB — fine for SQLite on CI. Selection time
-is dominated by diff size, not history depth, after batching. The next real
-ceiling is **recording time** (~15 ms/test), which is why the plan's sharded
-rotation recording exists as a Phase 5 option.
+These are historical local-benchmark numbers. Selection now also requires the
+snapshot tree to match the diff base tree; stale-tree cases fail open and must
+be rerun before citing the latency/selection figures as current performance.
+
+At ~0.9 MB per hot snapshot, a 10,000-test suite was extrapolated to ≈11 MB per
+snapshot. `tbs prune --keep 10` bounds only hot snapshot visibility, **not total
+repository size**: immutable manifests, deltas, and content blobs remain until a
+complete generation-retention policy is implemented. Recording time remains the
+practical ceiling (~15 ms/test in this benchmark), motivating delta/sharded
+recording.

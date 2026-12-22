@@ -87,12 +87,16 @@ def list_py_files(repo: str, commit: str) -> list[str]:
 
 
 def _module_to_path(module: str, py_files: frozenset[str] | set[str]) -> str | None:
-    """'app.constants' -> 'app/constants.py' (if that file exists in the commit)."""
-    candidate = module.replace(".", "/") + ".py"
-    if candidate in py_files:
-        return candidate
-    pkg_init = module.replace(".", "/") + "/__init__.py"
-    return pkg_init if pkg_init in py_files else None
+    """Resolve a module in flat or src-layout, if it exists in the commit."""
+    module_path = module.replace(".", "/")
+    for root in ("", "src/"):
+        candidate = f"{root}{module_path}.py"
+        if candidate in py_files:
+            return candidate
+        pkg_init = f"{root}{module_path}/__init__.py"
+        if pkg_init in py_files:
+            return pkg_init
+    return None
 
 
 @dataclass
@@ -182,8 +186,15 @@ def _extract_names_and_imports(
             target = _module_to_path(module, py_files) if module else None
             if target:
                 imported_files.add(target)
-            # `from app.constants import TAX_RATE` references TAX_RATE directly
             for alias in node.names:
+                # `from pkg import submodule` imports both pkg/__init__.py and
+                # pkg/submodule.py. Trying the longer module first is safe for
+                # `from pkg.mod import name`: no pkg/mod/name.py normally exists.
+                if module and alias.name != "*":
+                    submodule = _module_to_path(f"{module}.{alias.name}", py_files)
+                    if submodule:
+                        imported_files.add(submodule)
+                # `from app.constants import TAX_RATE` references TAX_RATE directly.
                 add(alias.name, node)
 
     return names, imported_files
@@ -191,7 +202,7 @@ def _extract_names_and_imports(
 
 # per-process memo + optional DB cache (Fix 2): the index is a pure
 # function of (repo, commit), so it is computed at most once per commit.
-_INDEX_CACHE: dict[tuple[str, str], StaticIndex] = {}
+_INDEX_CACHE: dict[tuple[str, str, str], StaticIndex] = {}
 
 # --- multiprocess parsing (10GB-scale: AST parse is CPU-bound) ---
 _WORKER_PY_FILES: frozenset[str] = frozenset()
@@ -220,7 +231,9 @@ def _parse_all(
     return [_parse_worker(a) for a in items]
 
 
-PARSER_VERSION = "v2"
+# Import resolution depends on both this parser and the commit's file universe.
+# Bump this to invalidate stale whole-index and per-blob analysis caches.
+PARSER_VERSION = "v3"
 
 
 def list_py_files_with_hashes(repo: str, commit: str) -> dict[str, str]:
@@ -240,12 +253,12 @@ def list_py_files_with_hashes(repo: str, commit: str) -> dict[str, str]:
 
 
 def build_static_index(repo: str, commit: str, store=None) -> StaticIndex:
-    key = (str(Path(repo).resolve()), commit)
+    key = (str(Path(repo).resolve()), commit, PARSER_VERSION)
     if key in _INDEX_CACHE:
         return _INDEX_CACHE[key]
     if store is not None:
         cached = store.get_cached_index(commit)
-        if cached is not None:
+        if cached is not None and cached.get("parser_version") == PARSER_VERSION:
             index = StaticIndex(
                 commit=commit,
                 py_files=cached["py_files"],
@@ -312,6 +325,7 @@ def build_static_index(repo: str, commit: str, store=None) -> StaticIndex:
         store.put_cached_index(
             commit,
             {
+                "parser_version": PARSER_VERSION,
                 "py_files": py_files,
                 "references": {
                     n: sorted([list(p) for p in pairs]) for n, pairs in index.references.items()

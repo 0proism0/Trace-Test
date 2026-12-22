@@ -61,8 +61,9 @@ def test_object_store_timeout_retry_idempotent(tmp_path):
     """对象存储超时后重试：put_if_absent 幂等，不产生部分对象。"""
     obj = FileObjectStore(tmp_path)
     obj.put_if_absent("k", b"v1")
-    # 超时/重试：第二次同 key 不覆盖，读取仍为 v1
-    obj.put_if_absent("k", b"v2")
+    # Same-key/different-content retries fail explicitly and never overwrite.
+    with pytest.raises(ValueError, match="collision"):
+        obj.put_if_absent("k", b"v2")
     assert obj.get("k") == b"v1"
 
 

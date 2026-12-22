@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 import time
@@ -32,9 +33,10 @@ def _store(repo: str):
 
     dsn = os.environ.get("TBS_PG_DSN")
     if dsn:
-        from tbs.store.pg import PostgresTraceStore
-
-        return PostgresTraceStore(dsn)
+        raise RuntimeError(
+            "PostgreSQL is an experimental store prototype and is not CLI-compatible; "
+            "unset TBS_PG_DSN to use SQLite"
+        )
     return SQLiteTraceStore(Path(repo).resolve() / ".tbs" / "traces.db")
 
 
@@ -64,7 +66,33 @@ def _cmd_diff(args: argparse.Namespace) -> int:
     return 0
 
 
+def _require_clean_worktree(repo: str) -> None:
+    """Reject traces whose source tree differs from the commit they claim."""
+    proc = subprocess.run(
+        ["git", "-C", repo, "status", "--porcelain=v1", "--untracked-files=normal"],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        detail = proc.stderr.strip() or f"git status exited {proc.returncode}"
+        raise RuntimeError(f"cannot verify worktree cleanliness before recording: {detail}")
+    changes = [line for line in proc.stdout.splitlines() if line.strip()]
+    if changes:
+        preview = "\n".join(f"  {line}" for line in changes[:10])
+        remainder = f"\n  ... and {len(changes) - 10} more" if len(changes) > 10 else ""
+        raise RuntimeError(
+            "recording requires a clean worktree; refusing to publish traces for "
+            "dirty tracked or non-ignored untracked files. Commit, stash, remove, "
+            f"or ignore these changes first:\n{preview}{remainder}"
+        )
+
+
 def _cmd_record(args: argparse.Namespace) -> int:
+    # This guard belongs at the command/publication boundary, not in the store:
+    # synthetic records and direct store tests intentionally remain usable.
+    # It also runs before delta's early-noop and before opening/creating a store.
+    _require_clean_worktree(args.repo)
     store = _store(args.repo)
     shard = None
     if args.shard:
@@ -74,7 +102,12 @@ def _cmd_record(args: argparse.Namespace) -> int:
         # P2.1：流式摄入（不构造完整 TraceRecord；记录从 blob 重建）
         from tbs.recorder.runner import run_and_stream
 
-        commit, n = run_and_stream(args.repo, store, python=args.python or sys.executable)
+        commit, n = run_and_stream(
+            args.repo,
+            store,
+            python=args.python or sys.executable,
+            pytest_args=_pytest_args(args),
+        )
         print(f"stream: ingested {n} tests at {commit[:8]} (bounded chunks)", file=sys.stderr)
         store.close()
         return 0
@@ -302,6 +335,7 @@ def _resolve_selection(args: argparse.Namespace):
         rotate_canaries=getattr(args, "rotate_canaries", False),
         recent_canaries=store.recent_canaries(),  # 久未抽查优先（评审 #4）
         lazy=getattr(args, "lazy", False),  # CLI --lazy 转发（评审 #3）
+        python=getattr(args, "python", None),
     )
     store.log_canaries(diff.head, sel.canaries)  # 跨轮探索历史
     store.close()
@@ -309,6 +343,25 @@ def _resolve_selection(args: argparse.Namespace):
 
 
 def _cmd_select(args: argparse.Namespace) -> int:
+    if os.environ.get("TBS_DISABLE") == "1":
+        note = "TBS_DISABLE=1 -> full run"
+        if args.json:
+            print(
+                json.dumps(
+                    {
+                        "full_run": True,
+                        "snapshot": None,
+                        "tests": [],
+                        "canaries": [],
+                        "notes": [note],
+                    },
+                    indent=2,
+                )
+            )
+        else:
+            print(f"# FULL RUN {note}", file=sys.stderr)
+        return 0
+
     _diff, sel = _resolve_selection(args)
     if args.json:
         print(
@@ -344,12 +397,19 @@ def _cmd_select(args: argparse.Namespace) -> int:
 
 
 def _cmd_run(args: argparse.Namespace) -> int:
-    _diff, sel = _resolve_selection(args)
     repo = Path(args.repo).resolve()
+    if os.environ.get("TBS_DISABLE") == "1":
+        print("# TBS_DISABLE=1 -> full run", file=sys.stderr)
+        proc = subprocess.run(
+            [args.python or sys.executable, "-m", "pytest"], cwd=repo, check=False
+        )
+        return proc.returncode
+
+    _diff, sel = _resolve_selection(args)
     for note in sel.notes:
         print(f"# {note}", file=sys.stderr)
 
-    cmd = [sys.executable, "-m", "pytest", f"--rootdir={repo}", "-q"]
+    cmd = [args.python or sys.executable, "-m", "pytest", f"--rootdir={repo}", "-q"]
     if sel.full_run:
         print("# full run (see notes above)", file=sys.stderr)
     else:
@@ -509,7 +569,9 @@ def main(argv: list[str] | None = None) -> int:
     p_pred.add_argument("--seed", type=int, default=42)
     p_pred.set_defaults(func=_cmd_predict)
 
-    p_replay = sub.add_parser("replay", help="re-run current policy over audited history")
+    p_replay = sub.add_parser(
+        "replay", help="deterministic rule-policy replay over audited history"
+    )
     add_common(p_replay)
     p_replay.add_argument("--seed", type=int, default=42)
     p_replay.set_defaults(func=_cmd_replay)
@@ -543,6 +605,9 @@ def main(argv: list[str] | None = None) -> int:
     p_sel.add_argument("--canary-rate", type=float, default=0.05)
     p_sel.add_argument("--seed", type=int, default=None, help="canary sampling seed (determinism)")
     p_sel.add_argument(
+        "--python", default=None, help="python interpreter for the target repo's venv"
+    )
+    p_sel.add_argument(
         "--rotate-canaries",
         action="store_true",
         help="rotate canary seed daily: new exploration samples over time",
@@ -564,6 +629,9 @@ def main(argv: list[str] | None = None) -> int:
     add_common(p_run)
     p_run.add_argument("--canary-rate", type=float, default=0.05)
     p_run.add_argument("--seed", type=int, default=None)
+    p_run.add_argument(
+        "--python", default=None, help="python interpreter for the target repo's venv"
+    )
     p_run.add_argument(
         "--lazy", action="store_true", help="prototype: lazy selection via persistent SQL indexes"
     )

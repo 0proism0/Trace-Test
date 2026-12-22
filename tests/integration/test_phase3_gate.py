@@ -57,7 +57,9 @@ def test_object_store_immutable_atomic(tmp_path):
     """S3 语义：put_if_absent 幂等、原子、内容寻址。"""
     obj = FileObjectStore(tmp_path)
     key = obj.put_if_absent("traces/blob1", b"data")
-    obj.put_if_absent("traces/blob1", b"different")  # 不可变：不覆盖
+    obj.put_if_absent("traces/blob1", b"data")  # identical retry is idempotent
+    with pytest.raises(ValueError, match="collision"):
+        obj.put_if_absent("traces/blob1", b"different")
     assert obj.get(key) == b"data"
     assert obj.exists(key)
 

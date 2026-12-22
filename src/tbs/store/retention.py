@@ -1,9 +1,14 @@
-"""独立保留策略（Phase 4）：不同制品类别独立过期；审计/发布引用的
-对象被 pin，不被回收。GC 只清无引用对象。"""
+"""Phase 4 retention policies.
+
+Blob collection is deliberately a *candidate listing* operation.  Physical GC
+is not enabled here: every reconstructable reference, including historical
+deltas and caller-owned pins, must be considered before an object is eligible.
+"""
 
 from __future__ import annotations
 
 import time
+from collections.abc import Iterable
 
 
 def prune_outcomes(store, older_than_s: float, keep_pinned: bool = True) -> int:
@@ -38,10 +43,24 @@ def prune_chunks(root, older_than_s: float) -> int:
     return n
 
 
-def collect_unreferenced_blobs(store) -> list[str]:
-    """GC 候选：不被任何 manifest 引用的 blob（不删除，只列出）。"""
+def collect_unreferenced_blobs(store, pins: Iterable[str] = ()) -> list[str]:
+    """List blobs unreachable from every trace representation.
+
+    The mutable hot manifest is not the only owner of a blob: checkpoint
+    reconstruction reads ``manifest_entries`` and incremental reconstruction
+    reads non-tombstone ``trace_delta`` rows.  Explicit pins are retained too.
+    This function never deletes anything; physical GC remains disabled until
+    its complete reference and concurrency safety can be proven.
+    """
+    pinned = set(pins)
     rows = store.con.execute(
-        "SELECT blob_hash FROM trace_blobs WHERE blob_hash NOT IN "
-        "(SELECT DISTINCT blob_hash FROM trace_manifest)"
+        "SELECT b.blob_hash FROM trace_blobs AS b "
+        "WHERE NOT EXISTS (SELECT 1 FROM trace_manifest AS m "
+        "WHERE m.blob_hash = b.blob_hash) "
+        "AND NOT EXISTS (SELECT 1 FROM manifest_entries AS e "
+        "WHERE e.blob_hash = b.blob_hash) "
+        "AND NOT EXISTS (SELECT 1 FROM trace_delta AS d "
+        "WHERE d.blob_hash = b.blob_hash AND d.blob_hash <> '') "
+        "ORDER BY b.blob_hash"
     ).fetchall()
-    return [r[0] for r in rows]
+    return [row[0] for row in rows if row[0] not in pinned]

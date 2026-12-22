@@ -11,9 +11,10 @@ import subprocess
 from dataclasses import dataclass
 
 from tbs.diff.classify import FileKind
-from tbs.diff.git_diff import DiffResult, get_diff
+from tbs.diff.git_diff import DiffResult
 from tbs.diff.imports import source_at
 from tbs.diff.symbols import semantic_diff
+from tbs.predict.historical import reconstructed_audit
 from tbs.store.db import SQLiteTraceStore
 
 FEATURE_NAMES = [
@@ -150,13 +151,28 @@ class FeatureExtractor:
         return sorted(self.snapshot.tests) if self.snapshot else []
 
 
+def _historical_extractor(
+    store: SQLiteTraceStore,
+    repo: str,
+    base: str,
+    head: str,
+    worktree_patch: str | None,
+    prediction_time: float,
+) -> tuple[FeatureExtractor, set[str]]:
+    """Materialize all repository-dependent feature inputs before cleanup."""
+    with reconstructed_audit(repo, base, head, worktree_patch) as (historical_repo, diff):
+        extractor = FeatureExtractor(store, historical_repo, diff, as_of=prediction_time)
+        baseline = store.failing_tests_at(diff.base, repo=historical_repo, as_of=prediction_time)
+    return extractor, baseline
+
+
 def build_dataset(
     store: SQLiteTraceStore, repo: str, exclude_flaky_labels: bool = True
 ) -> tuple[list[list[float]], list[int], list[tuple[str, str]]]:
     """(X, y, meta) from every audited range. meta = (range, test_id).
 
-    Label-noise handling (PLAN §4.4 pitfall 2): pairs where a quarantined
-    flaky test failed are DROPPED (its failure carries no signal).
+    Label-noise handling: pairs for tests known flaky at the prediction cutoff
+    are dropped symmetrically, whether the current outcome is pass or fail.
     """
     X: list[list[float]] = []
     y: list[int] = []
@@ -166,7 +182,7 @@ def build_dataset(
     # （同一 range 的重复审计不应被当作同一组的时间依据）。
     audits = store.con.execute(
         "SELECT id, commit_hash, range_desc, recorded_at, prediction_time, "
-        "base_commit, head_commit "
+        "base_commit, head_commit, worktree_patch "
         "FROM audit_log WHERE prediction_time IS NOT NULL "
         "AND status = 'finalized' "  # 评审：pending 不得进入训练
         "ORDER BY prediction_time"
@@ -179,9 +195,17 @@ def build_dataset(
     ).fetchall()
     outcome_ptr = 0
     running_counts: dict[str, list[int]] = {}  # test_id -> [total, fails]
-    extractor_cache: dict[tuple[str, str], FeatureExtractor] = {}
 
-    for audit_id, commit, range_desc, audited_at, prediction_time, base_saved, head_saved in audits:
+    for (
+        audit_id,
+        commit,
+        range_desc,
+        audited_at,
+        prediction_time,
+        base_saved,
+        head_saved,
+        worktree_patch,
+    ) in audits:
         while outcome_ptr < len(all_outcomes) and all_outcomes[outcome_ptr][2] < prediction_time:
             tid, oc, _ = all_outcomes[outcome_ptr]
             c = running_counts.setdefault(tid, [0, 0])
@@ -195,20 +219,11 @@ def build_dataset(
         base = base_saved or range_desc.split("..")[0]
         head = head_saved or commit
         try:
-            if (base, head) not in extractor_cache:
-                # 远端改进：先 rev-parse --verify 解析符号 base
-                base_resolved = subprocess.check_output(
-                    ["git", "-C", repo, "rev-parse", "--verify", base],
-                    text=True,
-                ).strip()
-                diff = get_diff(repo, base_resolved, head)
-                # Only use information available before prediction.
-                extractor_cache[(base, head)] = FeatureExtractor(
-                    store, repo, diff, as_of=prediction_time
-                )
-            extractor = extractor_cache[(base, head)]
+            extractor, baseline = _historical_extractor(
+                store, repo, base, head, worktree_patch, prediction_time
+            )
         except subprocess.CalledProcessError:
-            continue  # range references a since-deleted branch
+            continue  # range references a since-deleted branch or invalid patch
 
         if extractor.snapshot is None:
             continue
@@ -240,23 +255,15 @@ def build_dataset(
         if not outcomes:
             continue
         flaky = extractor.flaky
-        # 评审 #5：传 repo，让符号引用（如 'main'）经 rev-list 解析为哈希；
-        # 否则基线失败被错误置空。
-        baseline = store.failing_tests_at(
-            base,
-            as_of=prediction_time,
-        )
         for tid in extractor.all_test_ids():
             if tid not in outcomes:
                 continue
             if outcomes[tid] == "skipped":
                 continue  # 评审 #4：skipped 不是负样本，直接排除
+            if tid in flaky and exclude_flaky_labels:
+                continue  # symmetric label-noise exclusion: both pass and fail
             failed = outcomes[tid] in ("failed", "error")
-            if failed and tid in flaky:
-                if exclude_flaky_labels:
-                    continue  # label noise: drop entirely
-                # 评审：exclude_flaky_labels=False 必须保留 flaky 失败为正样本
-            elif failed and tid in baseline:
+            if failed and tid not in flaky and tid in baseline:
                 failed = False  # pre-existing: not this change's fault
             X.append(extractor.features_for(tid))
             y.append(1 if failed else 0)

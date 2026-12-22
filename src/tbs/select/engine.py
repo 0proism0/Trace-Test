@@ -21,18 +21,36 @@ Falls back to Phase-1 file-level behavior when the snapshot predates v2
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import random
+import subprocess
 from dataclasses import dataclass, field
 
 from tbs.diff.classify import FileKind
 from tbs.diff.git_diff import DiffResult
 from tbs.diff.imports import StaticIndex, build_static_index, git_show_many, source_at
 from tbs.diff.symbols import MODULE_SYMBOL, semantic_diff
-from tbs.recorder.runner import env_fingerprint
-from tbs.store.db import SQLiteTraceStore
+from tbs.recorder.runner import collect_test_ids, env_fingerprint
+from tbs.store.db import SQLiteTraceStore, TraceStoreCorruptionError
 
 CONSERVATIVE_CONFIG_PATTERNS = (".env",)
+
+
+def _git_tree(repo: str, revision: str) -> str | None:
+    out = subprocess.run(
+        ["git", "-C", repo, "rev-parse", "--verify", f"{revision}^{{tree}}"],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    return out.stdout.strip() if out.returncode == 0 else None
+
+
+def _snapshot_has_base_tree(repo: str, base: str, snapshot_commit: str) -> bool:
+    """Only identical-tree ancestors have the same collection/trace universe."""
+    base_tree = _git_tree(repo, base)
+    return base_tree is not None and base_tree == _git_tree(repo, snapshot_commit)
 
 
 @dataclass
@@ -48,17 +66,29 @@ class Selection:
 class _Ctx:
     """Lazily-built per-selection context (static index, snapshot helpers)."""
 
-    def __init__(self, diff: DiffResult, store: SQLiteTraceStore, repo: str, snapshot):
+    def __init__(
+        self,
+        diff: DiffResult,
+        store: SQLiteTraceStore,
+        repo: str,
+        snapshot,
+        python: str | None = None,
+    ):
         self.diff = diff
         self.store = store
         self.repo = repo
         self.snapshot = snapshot
+        self.python = python
         self._static_index: StaticIndex | None = None
         # batch-prefetch changed sources: 2 git calls total instead of 2 per
         # changed file (dominant cost on wide diffs / deep bases)
         self._src_old: dict[str, str | None] = {}
         self._src_new: dict[str, str | None] = {}
-        paths = [c.path for c in diff.by_kind(FileKind.CODE) if c.status not in {"D", "R"}]
+        paths = [
+            c.path
+            for c in diff.changes
+            if c.kind in {FileKind.CODE, FileKind.TEST_CODE} and c.status not in {"D", "R"}
+        ]
         if paths:
             self._src_old = git_show_many(repo, diff.base, paths)
             self._src_new = (
@@ -95,9 +125,9 @@ class _Ctx:
 
     def static_index(self) -> StaticIndex:
         if self._static_index is None:
-            self._static_index = build_static_index(
-                self.repo, self.snapshot.commit, store=self.store
-            )
+            # Traces may come from an ancestor, but references must describe
+            # the tree to which this diff applies (including newer files).
+            self._static_index = build_static_index(self.repo, self.diff.base, store=self.store)
         return self._static_index
 
     def coverers_of_file(self, path: str) -> set[str]:
@@ -151,10 +181,10 @@ class LazyCtx(_Ctx):
     """惰性选择原型：所有覆盖/依赖查询走持久倒排索引（SQL），
     不反序列化整份快照 record_json。"""
 
-    def __init__(self, diff, store, repo, commit):
+    def __init__(self, diff, store, repo, commit, python: str | None = None):
         from types import SimpleNamespace
 
-        super().__init__(diff, store, repo, SimpleNamespace(commit=commit, tests={}))
+        super().__init__(diff, store, repo, SimpleNamespace(commit=commit, tests={}), python=python)
         self._commit = commit
 
     @property
@@ -188,6 +218,7 @@ def select(
     recent_canaries: set[str] | None = None,
     lazy: bool = False,
     as_of: float | None = None,
+    python: str | None = None,
 ) -> Selection:
     if lazy:
         meta = store.nearest_snapshot_meta(repo, diff.base, as_of=as_of)
@@ -199,20 +230,53 @@ def select(
                 notes=[f"R4: no snapshot within walk of {diff.base[:8]} -> full run"],
             )
         commit, env_fp = meta
-        if env_fp != env_fingerprint(repo):
+        if not _snapshot_has_base_tree(repo, diff.base, commit):
             return Selection(
-                [], full_run=True, reasons={}, notes=["R4: env fingerprint changed -> full run"]
+                [],
+                full_run=True,
+                reasons={},
+                notes=["R4: snapshot commit tree differs from diff.base tree -> full run"],
+                snapshot_commit=commit,
+            )
+        try:
+            current_env = (
+                env_fingerprint(repo) if python is None else env_fingerprint(repo, python=python)
+            )
+        except (OSError, RuntimeError, ValueError) as exc:
+            return Selection(
+                [],
+                full_run=True,
+                reasons={},
+                notes=[f"R4: env fingerprint probe failed ({exc}) -> full run"],
+                snapshot_commit=commit,
+            )
+        if env_fp != current_env:
+            return Selection(
+                [],
+                full_run=True,
+                reasons={},
+                notes=["R4: env fingerprint changed -> full run"],
+                snapshot_commit=commit,
             )
         return _select_with_ctx(
-            LazyCtx(diff, store, repo, commit),
+            LazyCtx(diff, store, repo, commit, python=python),
             canary_rate,
             seed,
             rotate_canaries,
             recent_canaries,
             as_of=as_of,
         )
-    # R4: snapshot resolution
-    snapshot = store.nearest_snapshot(repo, diff.base)
+    # R4: snapshot resolution.  A damaged generation is never a partial trace:
+    # fail closed to a full run while direct store readers get the corruption detail.
+    try:
+        snapshot = store.nearest_snapshot(repo, diff.base)
+    except TraceStoreCorruptionError as exc:
+        return Selection(
+            [],
+            full_run=True,
+            reasons={},
+            notes=[f"R4: {exc} -> full run"],
+        )
 
     if as_of is not None and snapshot is not None and snapshot.recorded_at >= as_of:
         snapshot = None
@@ -224,7 +288,27 @@ def select(
             reasons={},
             notes=[f"R4: no trace snapshot within walk distance of {diff.base[:8]} -> full run"],
         )
-    if snapshot.env_fingerprint != env_fingerprint(repo):
+    if not _snapshot_has_base_tree(repo, diff.base, snapshot.commit):
+        return Selection(
+            [],
+            full_run=True,
+            reasons={},
+            notes=["R4: snapshot commit tree differs from diff.base tree -> full run"],
+            snapshot_commit=snapshot.commit,
+        )
+    try:
+        current_env = (
+            env_fingerprint(repo) if python is None else env_fingerprint(repo, python=python)
+        )
+    except (OSError, RuntimeError, ValueError) as exc:
+        return Selection(
+            [],
+            full_run=True,
+            reasons={},
+            notes=[f"R4: env fingerprint probe failed ({exc}) -> full run"],
+            snapshot_commit=snapshot.commit,
+        )
+    if snapshot.env_fingerprint != current_env:
         return Selection(
             [],
             full_run=True,
@@ -233,11 +317,39 @@ def select(
             snapshot_commit=snapshot.commit,
         )
 
-    ctx = _Ctx(diff, store, repo, snapshot)
+    ctx = _Ctx(diff, store, repo, snapshot, python=python)
     return _select_with_ctx(ctx, canary_rate, seed, rotate_canaries, recent_canaries, as_of=as_of)
 
 
+class _FullRun(Exception):
+    """Internal control flow for a safety fallback from any selection rule."""
+
+
+def _require_full_run(note: str) -> None:
+    raise _FullRun(note)
+
+
 def _select_with_ctx(
+    ctx: _Ctx,
+    canary_rate: float,
+    seed: int | None,
+    rotate_canaries: bool,
+    recent_canaries: set[str] | None,
+    as_of: float | None = None,
+) -> Selection:
+    try:
+        return _select_rules(ctx, canary_rate, seed, rotate_canaries, recent_canaries, as_of=as_of)
+    except _FullRun as exc:
+        return Selection(
+            [],
+            full_run=True,
+            reasons={},
+            notes=[str(exc)],
+            snapshot_commit=ctx.snapshot.commit,
+        )
+
+
+def _select_rules(
     ctx: _Ctx,
     canary_rate: float,
     seed: int | None,
@@ -257,29 +369,28 @@ def _select_with_ctx(
     for c in diff.changes:
         if c.kind == FileKind.CONFIG:
             if any(c.path.startswith(p) or f"/{p}" in c.path for p in CONSERVATIVE_CONFIG_PATTERNS):
-                notes.append(
-                    f"R2: {c.path} is env-level config -> select all "
+                _require_full_run(
+                    f"R2: {c.path} is env-level config -> full run "
                     f"(framework machinery may read it before tests)"
                 )
-                add(ctx.all_tests, f"R2: env config changed ({c.path})")
             else:
                 readers = ctx.readers_of(c.path)
                 if readers:
                     add(readers, f"R2: reads changed config {c.path}")
                     notes.append(f"R2: {c.path} -> {len(readers)} recorded reader(s)")
                 else:
-                    notes.append(
-                        f"R2: {c.path} has no recorded readers -> no selection beyond canaries"
-                    )
+                    _require_full_run(f"R2: {c.path} has no recorded readers -> full run")
         elif c.kind in (FileKind.DATA, FileKind.UNKNOWN):
             notes.append(f"R2b: non-code file {c.path} ({c.kind.value}) -> select all")
             add(ctx.all_tests, f"R2b: {c.kind.value} file changed ({c.path})")
 
     # ---- R1: changed tests select themselves ------------------------------
     for c in diff.by_kind(FileKind.TEST_CODE):
-        if c.status == "D":
-            notes.append(f"R1: test file {c.path} deleted -> nothing to select")
-            continue
+        if c.path.rsplit("/", 1)[-1] == "conftest.py":
+            _require_full_run(f"R1: collection configuration changed ({c.path}) -> full run")
+        if c.status in {"A", "D", "R"}:
+            _require_full_run(f"R1: test universe changed ({c.status} {c.path}) -> full run")
+        _select_changed_test(ctx, c)
         add(ctx.tests_in_file(c.path), f"R1: test file changed ({c.path})")
 
     # ---- R3/R5/R6: code changes -------------------------------------------
@@ -330,6 +441,71 @@ def _select_with_ctx(
     )
 
 
+def _test_universe(source: str | None) -> dict[str, tuple[str, ...]] | None:
+    """Return collection-relevant test definitions, excluding test bodies.
+
+    A body edit is handled by R1, while added/removed tests and decorator or
+    signature edits can change pytest's node ids and invalidate the snapshot's
+    test universe. None denotes a collection/parse failure.
+    """
+    if source is None:
+        return None
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError):
+        return None
+
+    universe: dict[str, tuple[str, ...]] = {}
+
+    def visit(body: list[ast.stmt], prefix: str, class_context: tuple[str, ...]) -> None:
+        for node in body:
+            if isinstance(node, ast.ClassDef):
+                qualname = f"{prefix}{node.name}"
+                signature = ast.dump(
+                    ast.ClassDef(
+                        name=node.name,
+                        bases=node.bases,
+                        keywords=node.keywords,
+                        body=[],
+                        decorator_list=node.decorator_list,
+                    )
+                )
+                visit(node.body, f"{qualname}.", (*class_context, signature))
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                qualname = f"{prefix}{node.name}"
+                if node.name.startswith("test_"):
+                    universe[qualname] = (
+                        *class_context,
+                        ast.dump(node.args),
+                        *(ast.dump(d) for d in node.decorator_list),
+                    )
+                visit(node.body, f"{qualname}.", class_context)
+
+    visit(tree.body, "", ())
+    return universe
+
+
+def _select_changed_test(ctx: _Ctx, c) -> None:
+    try:
+        collected = set(collect_test_ids(ctx.repo, python=ctx.python, paths=[c.path]))
+    except (OSError, RuntimeError):
+        _require_full_run(f"R1: pytest collection failed for {c.path} -> full run")
+    if collected != ctx.tests_in_file(c.path):
+        _require_full_run(
+            f"R1: collected test node IDs differ from snapshot for {c.path} -> full run"
+        )
+
+    old_src = ctx._src_old.get(c.path)
+    new_src = ctx._src_new.get(c.path)
+    change = semantic_diff(old_src, new_src)
+    if change.parse_error:
+        _require_full_run(f"R1: test collection may fail ({c.path} is unparseable) -> full run")
+    if _test_universe(old_src) != _test_universe(new_src):
+        _require_full_run(f"R1: test universe changed in {c.path} -> full run")
+    if change.module_level_changed:
+        _require_full_run(f"R1: module-level test collection inputs changed ({c.path}) -> full run")
+
+
 def _select_delete_rename(ctx: _Ctx, c, add, notes) -> None:
     """R3: deleted/renamed code file."""
     targets = ctx.coverers_of_file(c.path)
@@ -343,8 +519,9 @@ def _select_delete_rename(ctx: _Ctx, c, add, notes) -> None:
     if targets:
         add(targets, f"R3: {c.status} of {c.path} -> coverers + importers (depth<=2)")
     else:
-        notes.append(f"R3/R5: {c.status} file {c.path} unknown to traces -> select all")
-        add(ctx.all_tests, f"R3: {c.status} of untraced file {c.path}")
+        _require_full_run(
+            f"R3/R5: {c.status} file {c.path} has no reliable referencers -> full run"
+        )
 
 
 def _select_modified(ctx: _Ctx, c, add, notes) -> None:
@@ -355,8 +532,9 @@ def _select_modified(ctx: _Ctx, c, add, notes) -> None:
         if coverers:
             add(coverers, f"R6(v1): covers changed file {c.path}")
         else:
-            notes.append(f"R5(v1): {c.path} uncovered (collection-time) -> select all")
-            add(ctx.all_tests, f"R5(v1): collection-time file changed ({c.path})")
+            _require_full_run(
+                f"R5(v1): {c.path} has no reliable coverers or referencers -> full run"
+            )
         return
 
     old_src = ctx._src_old.get(c.path)
@@ -364,9 +542,7 @@ def _select_modified(ctx: _Ctx, c, add, notes) -> None:
     change = semantic_diff(old_src, new_src)
 
     if change.parse_error:
-        notes.append(f"R6: {c.path} unparseable (syntax error?) -> file-level selection")
-        add(ctx.coverers_of_file(c.path), f"R6: parse error in {c.path}")
-        return
+        _require_full_run(f"R6: {c.path} unparseable (syntax error?) -> full run")
 
     if not change.changed_symbols and not change.added:
         notes.append(
@@ -417,9 +593,9 @@ def _select_modified(ctx: _Ctx, c, add, notes) -> None:
                     )
                     handled = True
             if not handled:
-                notes.append(
-                    f"R6: changed symbol {sym} in {c.path} has no covering "
-                    f"test (dead code or untested)"
+                _require_full_run(
+                    f"R6: changed symbol {sym} in {c.path} has no reliable "
+                    f"coverers or referencers -> full run"
                 )
         if sym in change.deleted:
             # static supplement: who references the dead name?
@@ -451,11 +627,9 @@ def _select_module_level(ctx: _Ctx, c, change, add, notes) -> None:
                 f"R5: {c.path} names [{names}] -> {len(targets)} test(s) via static reference index"
             )
         else:
-            notes.append(
-                f"R5: changed names [{names}] in {c.path} have no "
-                f"referencers -> select all (unknown risk)"
+            _require_full_run(
+                f"R5: changed names [{names}] in {c.path} have no reliable referencers -> full run"
             )
-            add(ctx.all_tests, f"R5: unreferenced module-level change in {c.path}")
     else:
         # import statements / non-assignment module code changed
         importers = idx.importers_of(c.path, transitive_depth=2)
@@ -463,7 +637,6 @@ def _select_module_level(ctx: _Ctx, c, change, add, notes) -> None:
         if targets:
             add(targets, f"R6: module-level change in {c.path} -> importers (depth<=2)")
         else:
-            notes.append(f"R6: module-level change in {c.path}, no importers found -> select all")
-            add(ctx.all_tests, f"R6: untraced module-level change in {c.path}")
-
-            add(ctx.all_tests, f"R6: untraced module-level change in {c.path}")
+            _require_full_run(
+                f"R6: module-level change in {c.path} has no reliable importers -> full run"
+            )

@@ -57,7 +57,7 @@ def record(
             return DeltaStats("noop", 0, len(prev.tests), head, 0)
         if prev is not None:
             diff = get_diff(repo, prev.commit, head)
-            sel = select(diff, store, repo=repo, canary_rate=0.0, seed=42)
+            sel = select(diff, store, repo=repo, canary_rate=0.0, seed=42, python=python)
             if not sel.full_run:
                 if not sel.tests:
                     # nothing affected: inherit the previous snapshot wholesale
@@ -65,7 +65,7 @@ def record(
                         schema_version=SCHEMA_VERSION,
                         commit=head,
                         recorded_at=time.time(),
-                        env_fingerprint=env_fingerprint(repo),
+                        env_fingerprint=env_fingerprint(repo, python=python),
                         duration_ms_total=0,
                         tests=prev.tests,
                     )
@@ -74,12 +74,17 @@ def record(
                     return DeltaStats(
                         "delta", 0, len(prev.tests), head, int((time.monotonic() - start) * 1000)
                     )
-                fresh = run_and_record(repo, python=python, pytest_args=list(sel.tests))
+                fresh = run_and_record(
+                    repo,
+                    python=python,
+                    pytest_args=list(sel.tests),
+                    expected_test_ids=sel.tests,
+                )
                 merged = TraceRecord(
                     schema_version=SCHEMA_VERSION,
                     commit=head,
                     recorded_at=time.time(),
-                    env_fingerprint=env_fingerprint(repo),
+                    env_fingerprint=env_fingerprint(repo, python=python),
                     duration_ms_total=fresh.duration_ms_total,
                     tests={**prev.tests, **fresh.tests},  # fresh overrides stale
                 )
@@ -105,7 +110,12 @@ def record(
             raise ValueError(f"shard {k}/{n} is empty ({len(all_ids)} tests)")
         pytest_args = chosen
 
-    record = run_and_record(repo, python=python, pytest_args=pytest_args)
+    record = run_and_record(
+        repo,
+        python=python,
+        pytest_args=pytest_args,
+        expected_test_ids=chosen if shard is not None else None,
+    )
     if shard is not None:
         # 评审 #8：先对账本片的新鲜报告——收到的轨迹必须恰好等于本片
         # 选择的测试，然后才允许与任何旧记录合并。旧快照不得掩盖缺失。

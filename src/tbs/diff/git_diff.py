@@ -9,6 +9,7 @@ from __future__ import annotations
 import re
 import subprocess
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from tbs.diff.classify import FileKind, classify
 
@@ -102,9 +103,8 @@ def get_diff(
     """Compute classified changed regions between base and head.
 
     head may be "WORKTREE" (or None): diff the base commit against the
-    uncommitted working tree (staged + unstaged changes). Untracked files
-    are not included (git limitation) — new files are simply not selected
-    against, which is safe because nothing depends on them yet.
+    uncommitted working tree (staged + unstaged changes), including untracked
+    files that are not excluded by gitignore.
     """
     worktree = head in (None, "", "WORKTREE")
     range_spec = base if worktree else f"{base}..{head}"
@@ -150,6 +150,20 @@ def get_diff(
                     lines_by_path[current_path].add(new_start)
                 else:
                     lines_by_path[current_path].update(range(new_start, new_start + new_count))
+
+    # `git diff` omits untracked files. They are still real WORKTREE changes:
+    # in particular, an untracked test is absent from every trace snapshot.
+    if worktree:
+        untracked = _git(repo, "ls-files", "--others", "--exclude-standard", "-z")
+        for raw_path in untracked.split("\0"):
+            if not raw_path:
+                continue
+            path = normalize_path(raw_path)
+            if path in status_by_path:
+                continue
+            data = (Path(repo) / path).read_bytes()
+            lines_by_path[path] = set(range(1, len(data.splitlines()) + 1))
+            status_by_path[path] = ("A", None)
 
     for path, (status, old_path) in sorted(status_by_path.items()):
         result.changes.append(

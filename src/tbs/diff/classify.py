@@ -30,17 +30,25 @@ def classify(
     """
     p = PurePosixPath(path)
     name = p.name
-    parts = set(p.parts)
 
-    # explicit roots win
+    # Only actual test modules (and conftest) are TEST_CODE. Helpers below a
+    # conventional test directory must use CODE selection.
+    is_test_module = name.startswith(TEST_FILE_PREFIX) or name == "conftest.py"
+
+    # Explicit custom roots may contain arbitrarily named test modules, but
+    # conventional tests/ directories still use test_*.py/conftest.py naming.
     if test_roots and any(path.startswith(r) for r in test_roots):
-        return FileKind.TEST_CODE if name.endswith(".py") else FileKind.DATA
+        if name.endswith(".py"):
+            if set(p.parts) & TEST_DIR_NAMES and not is_test_module:
+                return FileKind.CODE
+            return FileKind.TEST_CODE
+        return FileKind.DATA
     if source_roots and any(path.startswith(r) for r in source_roots):
         return FileKind.CODE if name.endswith(".py") else _non_py_kind(p)
 
     # heuristics
     if name.endswith(".py"):
-        if parts & TEST_DIR_NAMES or name.startswith(TEST_FILE_PREFIX) or name == "conftest.py":
+        if is_test_module:
             return FileKind.TEST_CODE
         return FileKind.CODE
     return _non_py_kind(p)

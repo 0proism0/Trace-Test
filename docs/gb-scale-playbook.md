@@ -3,7 +3,7 @@
 How `tbs` scales from a 45-test fixture to a gigabyte-size monorepo, with the
 measured numbers behind each design choice.
 
-## The three Phase 5 mechanisms (implemented)
+## Recording mechanisms and a future scale architecture
 
 ### 1. Delta recording — `tbs record --delta`
 
@@ -26,20 +26,14 @@ union-merges into the same snapshot. Run the shards on different CI workers
 to parallelize recording, or rotate one shard per merge (every test gets a
 fresh trace every N merges).
 
-### 3. Postgres backend — `TBS_PG_DSN`
+### 3. Postgres backend — experimental direct store only
 
-`PostgresTraceStore` implements the identical `TraceStore` interface
-(snapshots, file index, outcomes, stability, audits, cache, pruning).
-Activate with:
-
-```bash
-pip install -e ".[postgres]"
-export TBS_PG_DSN=postgresql://user:pass@host:5432/tbs
-tbs record --delta
-```
-
-Everything above the store is untouched. **Experimental**: the live round-trip
-test runs only when a DSN is present (CI without a server skips it).
+`PostgresTraceStore` implements a legacy subset of the store API. It is **not
+CLI-compatible**: setting `TBS_PG_DSN` for CLI commands currently fails fast
+rather than silently dropping audit ownership or missing newer methods. The
+opt-in direct-store round trip still requires a live DSN; SQLite is the only
+supported CLI backend. The diagram below is a future architecture, not a
+currently supported deployment.
 
 ## The GB-scale architecture
 
@@ -57,18 +51,18 @@ test runs only when a DSN is present (CI without a server skips it).
 |---|---|
 | 800 tests (measured) | select 0.2–0.4 s; snapshot ~0.9 MB; full record ~12 s |
 | 10k tests | select ~1 s; snapshot ~11 MB; full record ~2 min → use delta/shards |
-| 100k tests, GB repo | select seconds; snapshot ~110 MB (prune --keep 10 ≈ 1 GB); full record only nightly, sharded across workers; delta per merge in seconds |
+| 100k tests, GB repo | Hypothetical only: requires sharding, real storage validation, and complete artifact retention; not certified |
 
 ## Operating rules at scale
 
 1. **Per merge:** `tbs record --delta` (seconds) + `tbs select` for PRs.
 2. **Nightly:** full sharded record (fresh traces, new/deleted tests, drift
-   reconcile) + `tbs prune --keep 10` to bound storage.
-3. **Retention:** snapshots are the large objects; outcomes are small and
-   kept forever for the ML history.
-4. **When SQLite is enough, use it.** Postgres is for multi-writer CI fleets,
-   not for laptops. Measured trigger: concurrent recorders or >1 GB of
-   retained snapshots.
+   reconcile) + `tbs prune --keep 10` to bound hot snapshot visibility.
+3. **Retention:** outcomes are retained for ML history; immutable manifests,
+   deltas, and blobs are also retained. Total storage is not bounded until
+   generation/blob retention is implemented.
+4. **When SQLite is enough, use it.** PostgreSQL multi-writer CI fleets are a
+   future architecture, not a supported current configuration.
 
 ## Measured at 1,000 modules / 8,000 tests / 200 commits (benchmark)
 
@@ -76,8 +70,9 @@ test runs only when a DSN is present (CI without a server skips it).
 - Selection: 0.2–0.25 s when a snapshot is within the 50-commit walk;
   deep-base with hundreds of changed files: ~9 s (wide diff dominates).
   Note: with only 3 snapshots per 200 commits, several benchmark cases
-  correctly fell back to FULL RUN (walk > 50) — per-merge `--delta`
-  recording exists precisely to avoid such gaps (fail-open, not an error)
+  correctly fell back to FULL RUN (walk > 50). Current builds additionally
+  require an identical snapshot/base tree, so these historical timings must
+  be rerun before being cited as current results.
 - Store: ~100 MB for 3 full snapshots (zlib + compact per-file index)
 - Language note: profiling showed the pure-Python training loops, not Python
   itself, were the cost — NumPy/SciPy vectorization + batched git I/O +
@@ -87,7 +82,9 @@ test runs only when a DSN is present (CI without a server skips it).
 ## What is NOT done yet (honest list)
 
 - The Postgres backend is untested against a live server in this environment
-  (no Postgres available); the interface and round-trip test are in place.
+  and is gated off for CLI use; only a direct-store prototype exists.
+- The standalone generation pointer is not wired to reader visibility, and
+  retention does not yet bound immutable artifact history.
 - A purpose-built `sys.monitoring` collector could cut recording overhead
   further; per-test start/stop is still the recording cost floor.
 - Cross-repo monorepo sharding *by package* (rather than by test count) is a

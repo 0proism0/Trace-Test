@@ -5,10 +5,10 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import platform
 import subprocess
 import sys
 import time
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -87,15 +87,55 @@ class TraceRecord:
         )
 
 
-def env_fingerprint(repo: str) -> str:
-    """Interpreter version + hash of dependency lockfiles (if present)."""
+_ENV_PROBE = r"""
+import importlib.metadata
+import json
+import os
+import platform
+
+payload = {
+    "implementation": platform.python_implementation(),
+    "version": platform.python_version(),
+    "build": platform.python_build(),
+    "os": os.name,
+    "system": platform.system(),
+    "machine": platform.machine(),
+    "distributions": sorted(
+        (dist.metadata.get("Name") or "", dist.version)
+        for dist in importlib.metadata.distributions()
+    ),
+}
+print(json.dumps(payload, sort_keys=True))
+"""
+
+
+def env_fingerprint(repo: str, python: str | None = None) -> str:
+    """Fingerprint the target interpreter, installed packages, and project locks."""
+    try:
+        proc = subprocess.run(
+            [python or sys.executable, "-c", _ENV_PROBE],
+            cwd=repo,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+    except OSError as exc:
+        raise RuntimeError(f"environment probe failed to start: {exc}") from exc
+    if proc.returncode != 0:
+        raise RuntimeError(f"environment probe exited {proc.returncode}: {proc.stderr[-300:]}")
+    try:
+        payload = json.loads(proc.stdout)
+        version = payload["version"]
+    except (json.JSONDecodeError, KeyError, TypeError) as exc:
+        raise RuntimeError("environment probe returned invalid metadata") from exc
+
     h = hashlib.sha256()
-    h.update(platform.python_version().encode())
+    h.update(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode())
     for name in ("requirements.txt", "poetry.lock", "uv.lock", "Pipfile.lock", "pyproject.toml"):
         p = Path(repo) / name
         if p.exists():
             h.update(p.read_bytes())
-    return f"py{platform.python_version()}+{h.hexdigest()[:12]}"
+    return f"py{version}+{h.hexdigest()[:12]}"
 
 
 def head_commit(repo: str) -> str:
@@ -154,20 +194,25 @@ def _attach_symbols(tests: dict[str, TestTrace], repo: str) -> None:
             trace.symbols[fpath] = sorted({lmap.get(line, "<module>") for line in lines})
 
 
-def collect_test_ids(repo: str, python: str | None = None) -> list[str]:
-    """Enumerate the suite's test nodeids without running them."""
+def collect_test_ids(
+    repo: str, python: str | None = None, paths: list[str] | None = None
+) -> list[str]:
+    """Enumerate test nodeids without running them, optionally for target paths."""
     repo = str(Path(repo).resolve())
+    cmd = [
+        python or sys.executable,
+        "-m",
+        "pytest",
+        "--collect-only",
+        "-q",
+        "-p",
+        "no:cacheprovider",
+        f"--rootdir={repo}",
+    ]
+    if paths:
+        cmd.extend(paths)
     out = subprocess.run(
-        [
-            python or sys.executable,
-            "-m",
-            "pytest",
-            "--collect-only",
-            "-q",
-            "-p",
-            "no:cacheprovider",
-            f"--rootdir={repo}",
-        ],
+        cmd,
         cwd=repo,
         check=False,
         capture_output=True,
@@ -221,10 +266,17 @@ def run_and_stream(
     collected = set(collect_test_ids(repo, python=python))
     received = {nid for nid, _ in iter_chunk_records(run_dir)}
     if collected != received:
-        raise RuntimeError("incomplete stream: collected/received mismatch")
+        missing = sorted(collected - received)
+        unexpected = sorted(received - collected)
+        raise RuntimeError(
+            "incomplete stream: collected/received mismatch "
+            f"({len(missing)} missing, {len(unexpected)} unexpected; "
+            f"missing examples: {missing[:3]}, unexpected examples: {unexpected[:3]}); "
+            "snapshot rejected"
+        )
     n = store.ingest_stream(
         head_commit(repo),
-        env_fingerprint(repo),
+        env_fingerprint(repo, python=python),
         run_id,
         _attach_symbols_stream(iter_chunk_records(run_dir), repo),
     )
@@ -249,9 +301,17 @@ def _attach_symbols_stream(records, repo: str):
 
 
 def run_and_record(
-    repo: str, pytest_args: list[str] | None = None, python: str | None = None
+    repo: str,
+    pytest_args: list[str] | None = None,
+    python: str | None = None,
+    expected_test_ids: Iterable[str] | None = None,
 ) -> TraceRecord:
-    """Run the full suite in `repo` under per-test coverage; return a TraceRecord."""
+    """Run tests under per-test coverage and reconcile an explicit test universe.
+
+    Full recording and auditing leave ``expected_test_ids`` unset, which always
+    means the complete collection. Delta and shard callers must pass their
+    selected IDs explicitly; pytest argument shapes are never used to infer scope.
+    """
     repo = str(Path(repo).resolve())
     # 唯一 run 目录（评审 Phase 0）：每次录制独立 run_id，xdist worker
     # 只写自己的 part 文件，重试/并发不互相覆盖。
@@ -293,23 +353,24 @@ def run_and_record(
 
     tests = _load_report(report_file)
 
-    # 对账（评审 Phase 0）：完整运行时，收集到的测试 ID 必须与收到的轨迹
-    # 一致；不一致说明有 worker 崩溃或输出丢失，拒绝发布不完整快照。
-    # xdist 参数（-n N）不影响完整性对账；只有显式 nodeid 过滤
-    # （delta/分片子集）才跳过全量对账
-    # 路径或 nodeid 过滤都算子集运行（跳过全量对账）；纯选项（-n 4）不算
-    has_nodeid_filter = pytest_args is not None and any(
-        "::" in a or not a.startswith("-") for a in pytest_args
+    # Reconcile against caller intent, never against the spelling of pytest args.
+    # Thus xdist still reconciles the full collection, while -k, nodeid/path
+    # filters, and early-stop options cannot silently publish a partial full run.
+    expected = (
+        set(expected_test_ids)
+        if expected_test_ids is not None
+        else set(collect_test_ids(repo, python=python))
     )
-    if not has_nodeid_filter:
-        collected = set(collect_test_ids(repo, python=python))
-        received = set(tests)
-        if collected != received:
-            missing = sorted(collected - received)
-            raise RuntimeError(
-                f"incomplete recording: {len(missing)} collected test(s) "
-                f"missing traces (e.g. {missing[:3]}); snapshot rejected"
-            )
+    received = set(tests)
+    if expected != received:
+        missing = sorted(expected - received)
+        unexpected = sorted(received - expected)
+        raise RuntimeError(
+            "incomplete recording: expected test universe does not match traces "
+            f"({len(missing)} missing, {len(unexpected)} unexpected; "
+            f"missing examples: {missing[:3]}, unexpected examples: {unexpected[:3]}); "
+            "snapshot rejected"
+        )
 
     _attach_symbols(tests, repo)
 
@@ -317,7 +378,7 @@ def run_and_record(
         schema_version=SCHEMA_VERSION,
         commit=head_commit(repo),
         recorded_at=time.time(),
-        env_fingerprint=env_fingerprint(repo),
+        env_fingerprint=env_fingerprint(repo, python=python),
         duration_ms_total=duration_ms,
         tests=tests,
         run_id=run_id,

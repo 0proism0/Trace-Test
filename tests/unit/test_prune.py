@@ -34,6 +34,15 @@ def test_prune_keeps_newest_and_preserves_outcomes(tmp_path):
         store.con.execute("SELECT COUNT(*) FROM trace_files WHERE commit_hash = 'c0'").fetchone()[0]
         == 0
     )
+    assert (
+        store.con.execute(
+            "SELECT COUNT(*) FROM trace_manifest WHERE commit_hash = 'c0'"
+        ).fetchone()[0]
+        == 0
+    )
+    # Immutable generation history and its blobs are intentionally retained.
+    assert store.con.execute("SELECT COUNT(*) FROM manifest_entries").fetchone()[0] == 6
+    assert store.con.execute("SELECT COUNT(*) FROM trace_blobs").fetchone()[0] == 1
     # outcomes preserved
     assert store.con.execute("SELECT COUNT(*) FROM outcomes").fetchone()[0] == 6
     # idempotent: nothing left to prune

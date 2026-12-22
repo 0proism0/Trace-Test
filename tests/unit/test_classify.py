@@ -13,6 +13,13 @@ def test_test_files():
     assert classify("test_top.py") == FileKind.TEST_CODE
 
 
+def test_helpers_under_test_directories_are_code():
+    assert classify("tests/helpers.py") == FileKind.CODE
+    assert classify("tests/support/factories.py") == FileKind.CODE
+    assert classify("testing/conftest.py") == FileKind.TEST_CODE
+    assert classify("tests/helpers.py", test_roots=("tests/",)) == FileKind.CODE
+
+
 def test_config_files():
     assert classify("config/settings.yaml") == FileKind.CONFIG
     assert classify(".env.example") == FileKind.CONFIG

@@ -1,12 +1,10 @@
-"""Historical replay: re-run the CURRENT selection policy over every audited
-commit and score it against the outcomes recorded at audit time.
+"""Deterministic historical replay of the CURRENT rule-based selection policy.
 
-This is the Phase-4 evaluation harness (PLAN §4.5 / §11.3): any policy change,
-feature, or future ML model is evaluated here BEFORE touching real behavior —
-counterfactual testing without re-running a single test.
+Replay never evaluates an ML model or threshold policy. It scores deterministic
+selection against outcomes recorded at audit time without re-running tests.
 
-Known limitation (documented in the plan): replay can only score tests whose
-outcomes were recorded during the original audit (full suite => complete).
+Known limitation: replay can only score tests whose outcomes were recorded
+during the original audit (full suite => complete).
 """
 
 from __future__ import annotations
@@ -14,7 +12,7 @@ from __future__ import annotations
 import subprocess
 from dataclasses import dataclass, field
 
-from tbs.diff.git_diff import get_diff
+from tbs.predict.historical import reconstructed_audit
 from tbs.select.engine import select
 from tbs.store.db import SQLiteTraceStore
 
@@ -98,73 +96,60 @@ def replay(
         worktree_patch,
     ) in audits:
         try:
-            # 评审：优先使用审计保存的不可变 base/head
+            # Resolve saved identities and reconstruct worktree patches in an
+            # isolated historical checkout, never the user's current worktree.
             base = base_saved or range_desc.split("..")[0]
             head = head_saved or commit
-
-            if worktree_patch:
-                # P4.1：工作区审计使用保存的 patch 重建 diff，而不是重新
-                # 计算（历史工作区已不存在）
-                from tbs.diff.git_diff import parse_unified_patch
-
-                diff = parse_unified_patch(worktree_patch, base)
-            else:
-                base = subprocess.check_output(
-                    ["git", "-C", repo, "rev-parse", "--verify", base],
-                    text=True,
-                ).strip()
-                diff = get_diff(repo, base, head)
-
-            snapshot = store.nearest_snapshot(repo, diff.base)
-
-            if snapshot is None or snapshot.recorded_at >= prediction_time:
-                report.errors.append(f"{range_desc}: no valid historical snapshot")
-                continue
-
-            flaky_set = {t for t, _, _ in store.flaky_tests(as_of=prediction_time)}
-
-            outcomes = _latest_outcomes(
-                store, commit, prediction_time, audited_at, audit_id=audit_id
-            )
-
-            if not outcomes:
-                report.errors.append(f"{range_desc}: no audit outcomes")
-                continue
-
-            baseline_failures = store.failing_tests_at(diff.base, repo=repo, as_of=prediction_time)
-
-            sel = select(
+            with reconstructed_audit(repo, base, head, worktree_patch) as (
+                historical_repo,
                 diff,
-                store,
-                repo=repo,
-                canary_rate=canary_rate,
-                seed=seed,
-                as_of=prediction_time,
-            )
+            ):
+                snapshot = store.nearest_snapshot(historical_repo, diff.base)
 
-            failures = {
-                t
-                for t, o in outcomes.items()
-                if o in ("failed", "error") and t not in flaky_set and t not in baseline_failures
-            }
+                if snapshot is None or snapshot.recorded_at >= prediction_time:
+                    report.errors.append(f"{range_desc}: no valid historical snapshot")
+                    continue
 
-            missed = sorted(failures - set(sel.tests)) if not sel.full_run else []
-
-            selected_count = len(outcomes) if sel.full_run else len(sel.tests)
-
-            report.rows.append(
-                ReplayRow(
-                    range_desc=range_desc,
-                    commit=commit,
-                    selected=selected_count,
-                    failures=len(failures),
-                    missed=missed,
-                    note="full-run fallback" if sel.full_run else "",
+                flaky_set = {t for t, _, _ in store.flaky_tests(as_of=prediction_time)}
+                outcomes = _latest_outcomes(
+                    store, commit, prediction_time, audited_at, audit_id=audit_id
                 )
-            )
+                if not outcomes:
+                    report.errors.append(f"{range_desc}: no audit outcomes")
+                    continue
 
-            report.total_selected += selected_count
-            report.total_missed += len(missed)
+                baseline_failures = store.failing_tests_at(
+                    diff.base, repo=historical_repo, as_of=prediction_time
+                )
+                sel = select(
+                    diff,
+                    store,
+                    repo=historical_repo,
+                    canary_rate=canary_rate,
+                    seed=seed,
+                    as_of=prediction_time,
+                )
+                failures = {
+                    t
+                    for t, o in outcomes.items()
+                    if o in ("failed", "error")
+                    and t not in flaky_set
+                    and t not in baseline_failures
+                }
+                missed = sorted(failures - set(sel.tests)) if not sel.full_run else []
+                selected_count = len(outcomes) if sel.full_run else len(sel.tests)
+                report.rows.append(
+                    ReplayRow(
+                        range_desc=range_desc,
+                        commit=commit,
+                        selected=selected_count,
+                        failures=len(failures),
+                        missed=missed,
+                        note="full-run fallback" if sel.full_run else "",
+                    )
+                )
+                report.total_selected += selected_count
+                report.total_missed += len(missed)
 
         except subprocess.CalledProcessError as e:
             report.errors.append(f"{range_desc}: {e}")

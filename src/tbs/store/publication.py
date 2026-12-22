@@ -21,25 +21,58 @@ def begin_generation(store, project_id: str, commit: str) -> str:
     return gid
 
 
-def publish_generation(store, generation_id: str) -> None:
-    """单事务内 pending/publishing -> published，并原子切换读者指针。
-    读者在同一事务外只看到上一个或这一个完整代际。"""
+def publish_generation(store, generation_id: str, *, complete: bool = True) -> None:
+    """Publish a complete generation with checked state transitions.
+
+    ``complete`` is the prototype's explicit attestation that all referenced
+    artifacts are durable; an incomplete attempt is rejected without changing
+    either the generation or the reader pointer.  Only pending/publishing
+    generations can enter published.  Repeating a publish is idempotent and
+    never moves the pointer back to an older generation.
+    """
     with store.con:
         row = store.con.execute(
-            "SELECT project_id FROM publication_generations WHERE generation_id = ?",
+            "SELECT project_id, status, created_at FROM publication_generations "
+            "WHERE generation_id = ?",
             (generation_id,),
         ).fetchone()
         if row is None:
             raise ValueError(f"unknown generation {generation_id}")
-        store.con.execute(
+        project_id, status, created_at = row
+        if status == "published":
+            return
+        if status not in ("pending", "publishing"):
+            raise ValueError(
+                f"invalid generation transition {status} -> published for {generation_id}"
+            )
+        if not complete:
+            raise ValueError(f"generation {generation_id} is incomplete")
+
+        current = store.con.execute(
+            "SELECT c.generation_id, g.status, g.created_at FROM current_generation AS c "
+            "LEFT JOIN publication_generations AS g "
+            "ON g.generation_id = c.generation_id WHERE c.project_id = ?",
+            (project_id,),
+        ).fetchone()
+        if current is not None and current[1] != "published":
+            raise ValueError(f"current generation {current[0]} is not published")
+        if current is not None and current[2] > created_at:
+            raise ValueError(f"generation {generation_id} is older than the current generation")
+
+        # Compare-and-swap the generation status.  The status predicate keeps
+        # failed/unknown transitions out even if this code is called concurrently.
+        updated = store.con.execute(
             "UPDATE publication_generations SET status = 'published', "
-            "published_at = ? WHERE generation_id = ?",
+            "published_at = ? WHERE generation_id = ? "
+            "AND status IN ('pending', 'publishing')",
             (time.time(), generation_id),
         )
-        # compare-and-swap：读者指针只在代际完整后翻转
+        if updated.rowcount != 1:
+            raise ValueError(f"generation {generation_id} changed during publication")
         store.con.execute(
-            "INSERT OR REPLACE INTO current_generation VALUES (?, ?)",
-            (row[0], generation_id),
+            "INSERT INTO current_generation (project_id, generation_id) VALUES (?, ?) "
+            "ON CONFLICT(project_id) DO UPDATE SET generation_id = excluded.generation_id",
+            (project_id, generation_id),
         )
 
 

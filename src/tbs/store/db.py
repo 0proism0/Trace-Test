@@ -17,6 +17,10 @@ from tbs.recorder.runner import SCHEMA_VERSION, TestTrace, TraceRecord
 _SCHEMA = (Path(__file__).parent / "schema.sql").read_text()
 
 
+class TraceStoreCorruptionError(RuntimeError):
+    """A published trace cannot be reconstructed without loss or ambiguity."""
+
+
 def _pack(symset: set[tuple[str, str]]) -> bytes:
     """Compress a set of (file, symbol) pairs for storage."""
     return zlib.compress(json.dumps(sorted([list(p) for p in symset])).encode())
@@ -99,7 +103,12 @@ class SQLiteTraceStore(TraceStore):
             if "manifest_id" not in pk_cols:
                 # 评审：只追加列不够——旧主键按 commit 塌缩代际且位置插入
                 # 会写错列。重建为新主键表并显式列名拷贝。
-                self.con.executescript("""
+                backfill = (
+                    "COALESCE(manifest_id, commit_hash)"
+                    if "manifest_id" in dcols
+                    else "commit_hash"
+                )
+                self.con.executescript(f"""
                     CREATE TABLE trace_delta_new (
                         manifest_id TEXT NOT NULL,
                         commit_hash TEXT NOT NULL,
@@ -108,17 +117,10 @@ class SQLiteTraceStore(TraceStore):
                         PRIMARY KEY (manifest_id, test_id)
                     );
                     INSERT INTO trace_delta_new (manifest_id, commit_hash, test_id, blob_hash)
-                        SELECT commit_hash, commit_hash, test_id, blob_hash FROM trace_delta;
+                        SELECT {backfill}, commit_hash, test_id, blob_hash FROM trace_delta;
                     DROP TABLE trace_delta;
                     ALTER TABLE trace_delta_new RENAME TO trace_delta;
                 """)
-            dcols = {r[1] for r in self.con.execute("PRAGMA table_info(trace_delta)")}
-            if "manifest_id" not in dcols:
-                # 评审：旧三列表必须迁移，否则写入报 4 values supplied
-                self.con.execute("ALTER TABLE trace_delta ADD COLUMN manifest_id TEXT")
-                self.con.execute(
-                    "UPDATE trace_delta SET manifest_id = commit_hash WHERE manifest_id IS NULL"
-                )
             mcols = {r[1] for r in self.con.execute("PRAGMA table_info(manifests)")}
             if "parent_commit" not in mcols:
                 self.con.execute("ALTER TABLE manifests ADD COLUMN parent_commit TEXT")
@@ -183,216 +185,182 @@ class SQLiteTraceStore(TraceStore):
         artifact: bool = True,
         merge_existing: bool = True,
     ) -> None:
-        if not complete:
-            # 评审 Phase 0：不完整的录制不得发布快照
-            raise ValueError("incomplete recording run: snapshot rejected")
-        """Store a snapshot. If one already exists for this commit, MERGE by
-        union (Phase 3): the stored trace is the union of all recording runs,
-        which can only over-select — safe by construction. Per-test stability
-        (Jaccard across runs) is tracked in test_stability.
+        """Store one execution and, when requested, publish its union-merged view.
 
-        executed（评审 #6）：只有真正执行过的测试才能计入原始运行证据
-        （trace_runs / test_stability / outcomes）。None 表示全部为新执行；
-        delta 继承的快照传 executed=set() 或仅含新录测试的子集，
-        防止继承记录被当成独立执行证据。
+        Raw execution evidence is captured before ``_union_fresh_universe``
+        mutates the incoming record.  A same-run retry is validated against its
+        immutable generation before any write.
         """
-        self._conflict_check(
-            sorted(record.tests),
-            _artifact_hashes_of(record),
-            record.env_fingerprint,
-            record.schema_version,
-            f"m-{record.commit[:8]}-{record.run_id or time.time_ns()}",
-        )
-        fresh = set(record.tests) if executed is None else executed
-        existing = self.get_snapshot(record.commit)
-        # 不可变版本（评审：审计引用固定快照版本，不覆盖历史）
-        # artifact=False：发布已齐分片时不重复写版本制品（评审 #7）
-        # 评审 #12：版本制品按 run_id 幂等——同一执行重试不新增版本。
-        if artifact and record.run_id:
-            dup = self.con.execute(
-                "SELECT 1 FROM snapshot_versions WHERE run_id = ? LIMIT 1",
-                (record.run_id,),
-            ).fetchone()
-            if dup:
-                artifact = False
-        if artifact:
-            self.con.execute(
-                "INSERT INTO snapshot_versions (commit_hash, env_fingerprint, "
-                "recorded_at, duration_ms, record_json, run_id) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
-                (
-                    record.commit,
-                    record.env_fingerprint,
-                    record.recorded_at,
-                    record.duration_ms_total,
-                    sqlite3.Binary(zlib.compress(record.to_json().encode())),
-                    record.run_id,
-                ),
-            )
+        if not complete:
+            raise ValueError("incomplete recording run: snapshot rejected")
+        mid = f"m-{record.commit[:8]}-{record.run_id or time.time_ns()}"
         with self.con:
-            # stability first: it must see THIS run's raw symbol sets
-            # (_union_records mutates the record in place)
+            self._conflict_check(record.tests, record.env_fingerprint, record.schema_version, mid)
+            fresh = set(record.tests) if executed is None else executed
+            existing = self.get_snapshot(record.commit) if publish and merge_existing else None
+            if artifact and record.run_id:
+                dup = self.con.execute(
+                    "SELECT 1 FROM snapshot_versions WHERE run_id = ? LIMIT 1",
+                    (record.run_id,),
+                ).fetchone()
+                if dup:
+                    artifact = False
+            if artifact:
+                self.con.execute(
+                    "INSERT INTO snapshot_versions (commit_hash, env_fingerprint, "
+                    "recorded_at, duration_ms, record_json, run_id) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    (
+                        record.commit,
+                        record.env_fingerprint,
+                        record.recorded_at,
+                        record.duration_ms_total,
+                        sqlite3.Binary(zlib.compress(record.to_json().encode())),
+                        record.run_id,
+                    ),
+                )
+
+            # Stability must see this run's raw symbol sets, before union.
             self._update_stability(record, only=fresh)
             self._store_raw_runs(record, only=fresh)
-            # 评审 #8：outcomes 属于真实执行证据，与是否发布无关——
-            # 每次真实执行恰好记录一次；pending 分片也必须记录。
-            # 评审 TB-3：执行 ID 幂等。execution_id = run_id:test_id；
-            # 同一 TraceRecord 的重试不会重复产生 outcome。
-            for t in record.tests.values():
-                if t.test_id not in fresh:
-                    continue
-                exec_id = f"{record.run_id or (record.commit + ':' + str(record.recorded_at))}:{t.test_id}"
-                exists = self.con.execute(
-                    "SELECT 1 FROM outcomes WHERE execution_id = ? LIMIT 1",
-                    (exec_id,),
-                ).fetchone()
-                if exists:
-                    continue  # 幂等重试：同一执行不重复记录
-                self.con.execute(
-                    "INSERT INTO outcomes (commit_hash, test_id, outcome, "
-                    "duration_ms, recorded_at, execution_id) "
-                    "VALUES (?, ?, ?, ?, ?, ?)",
-                    (record.commit, t.test_id, t.outcome, t.duration_ms, time.time(), exec_id),
-                )
-        if existing is not None and publish and merge_existing:
-            # 评审 #8：pending 分片不得与旧快照合并。
-            # 评审 #9：已通过清单校验的分片发布也不再与旧快照合并——
-            # 否则已删除的测试会被重新引入，发布全集 ≠ 通过校验的全集。
-            record = _union_fresh_universe(existing, record)
-        if not publish:
-            return  # 制品与运行证据已写；可选择视图与索引等发布时再写
-        with self.con:
-            # zlib-compress the JSON record: ~10x smaller. Scale note: the
-            # full per-test record dominated store size (~29 MB/snapshot at
-            # 800 tests uncompressed -> few MB compressed).
-            payload = sqlite3.Binary(zlib.compress(record.to_json().encode()))
-            self.con.execute(
-                "INSERT OR REPLACE INTO snapshots VALUES (?, ?, ?, ?, ?)",
-                (
-                    record.commit,
-                    record.env_fingerprint,
-                    record.recorded_at,
-                    record.duration_ms_total,
-                    payload,
-                ),
-            )
-            self.con.execute("DELETE FROM trace_files WHERE commit_hash = ?", (record.commit,))
-            by_file: dict[str, set[str]] = {}
-            for t in record.tests.values():
-                for fpath in t.coverage:
-                    by_file.setdefault(fpath, set()).add(t.test_id)
-            self.con.executemany(
-                "INSERT INTO trace_files VALUES (?, ?, ?)",
-                [(record.commit, fpath, _pack_strs(tids)) for fpath, tids in by_file.items()],
-            )
-            # 持久符号倒排索引 + 读依赖索引（lazy 选择原型）
-            by_sym: dict[tuple[str, str], set[str]] = {}
-            by_dep: dict[str, set[str]] = {}
-            for t in record.tests.values():
-                for fpath, syms in t.symbols.items():
-                    for s in syms:
-                        by_sym.setdefault((fpath, s), set()).add(t.test_id)
-                for d in t.file_deps:
-                    by_dep.setdefault(d, set()).add(t.test_id)
-            self.con.execute("DELETE FROM symbol_index WHERE commit_hash = ?", (record.commit,))
-            self.con.executemany(
-                "INSERT INTO symbol_index VALUES (?, ?, ?, ?)",
-                [(record.commit, f, s, _pack_strs(tids)) for (f, s), tids in by_sym.items()],
-            )
-            self.con.execute("DELETE FROM dep_index WHERE commit_hash = ?", (record.commit,))
-            self.con.executemany(
-                "INSERT INTO dep_index VALUES (?, ?, ?)",
-                [(record.commit, d, _pack_strs(tids)) for d, tids in by_dep.items()],
-            )
-            # 测试全集（含零覆盖测试）
-            self.con.execute("DELETE FROM test_universe WHERE commit_hash = ?", (record.commit,))
-            self.con.executemany(
-                "INSERT INTO test_universe VALUES (?, ?)",
-                [(record.commit, tid) for tid in record.tests],
-            )
-            # 内容寻址制品在合并**之后**写入（P1.3：清单 blob 必须与发布的
-            # 合并轨迹一致）；blob 只含轨迹内容（P1.4：不含 outcome/duration）。
-            universe_hash = hashlib.sha256(json.dumps(sorted(record.tests)).encode()).hexdigest()
-            artifact_hashes = []
-            # 评审：发布清单 == 发布全集——先删本 commit 旧清单行，
-            # 已删除测试不得留在清单/导出中。
-            self.con.execute("DELETE FROM trace_manifest WHERE commit_hash = ?", (record.commit,))
-            for tid, t in record.tests.items():
-                body = zlib.compress(
-                    json.dumps(
-                        {
-                            "coverage": t.coverage,
-                            "symbols": t.symbols,
-                            "file_deps": t.file_deps,
-                        },
-                        sort_keys=True,
-                    ).encode()
-                )
-                blob_hash = hashlib.sha256(body).hexdigest()
-                artifact_hashes.append(blob_hash)
-                self.con.execute(
-                    "INSERT OR IGNORE INTO trace_blobs VALUES (?, ?)",
-                    (blob_hash, sqlite3.Binary(body)),
-                )
-                self.con.execute(
-                    "INSERT OR REPLACE INTO trace_manifest VALUES (?, ?, ?)",
-                    (record.commit, tid, blob_hash),
-                )
-            mid = f"m-{record.commit[:8]}-{record.run_id or time.time_ns()}"
-            # 评审：重试携带冲突内容时拒绝（manifest 已存在但全集不同）
-            existing = self.con.execute(
-                "SELECT test_universe_hash FROM manifests WHERE manifest_id = ?", (mid,)
-            ).fetchone()
-            if existing and existing[0] != universe_hash:
-                raise ValueError(f"retry with conflicting content for manifest {mid}")
-            cur = self.con.execute(
-                "INSERT OR IGNORE INTO manifests (manifest_id, project_id, commit_hash, "
-                "environment_hash, collection_manifest_hash, test_universe_hash, "
-                "run_plan, artifacts_json, schema_version, policy_version, "
-                "status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    mid,
-                    "default",
-                    record.commit,
-                    record.env_fingerprint,
-                    None,
-                    universe_hash,
-                    None,
-                    json.dumps(sorted(set(artifact_hashes))),
-                    record.schema_version,
-                    "v2",
-                    "published",
-                    time.time_ns(),
-                ),
-            )
-            if cur.rowcount == 1:  # 只有新发布才写不可变清单条目
-                self._write_manifest_entries(mid, record.commit)
-            newly = cur.rowcount == 1  # 直接从 manifest 插入游标判定
-            self._write_trace_delta(record.commit, mid, newly_published=newly)
+            self._store_outcomes(record, only=fresh)
+            if existing is not None and publish and merge_existing:
+                record = _union_fresh_universe(existing, record)
+            if not publish:
+                return
+            self._write_publication(record, mid, streaming=False)
 
     def _conflict_check(
-        self, test_ids: list[str], artifacts: list[str], env_fp: str, schema_version: int, mid: str
+        self,
+        record_tests: dict[str, TestTrace],
+        env_fp: str,
+        schema_version: int,
+        mid: str,
     ) -> None:
-        """评审：重试/冲突检测必须在任何热写之前完成，且比较内容不止
-        全集哈希——制品哈希集合、环境指纹、schema/policy 版本全部参与。"""
-        universe_hash = hashlib.sha256(json.dumps(sorted(test_ids)).encode()).hexdigest()
-        artifacts = list(artifacts)
+        """Reject incompatible retries using this generation's immutable blobs.
+
+        The published generation may be a union of several raw runs.  Therefore
+        an identical retry or a per-file/per-test raw subset is valid, while
+        changed content, ownership, environment, schema, or universe is not.
+        """
         row = self.con.execute(
-            "SELECT test_universe_hash, artifacts_json, environment_hash, "
-            "schema_version FROM manifests WHERE manifest_id = ?",
+            "SELECT test_universe_hash, environment_hash, schema_version "
+            "FROM manifests WHERE manifest_id = ?",
             (mid,),
         ).fetchone()
         if row is None:
             return
-        uh, aj, env, sv = row
-        if uh != universe_hash:
+        universe_hash, env, stored_schema = row
+        incoming_universe = hashlib.sha256(json.dumps(sorted(record_tests)).encode()).hexdigest()
+        if universe_hash != incoming_universe:
             raise ValueError(f"retry with conflicting universe for manifest {mid}")
-        if set(json.loads(aj)) != set(artifacts):
-            raise ValueError(f"retry with conflicting trace artifacts for manifest {mid}")
         if env != env_fp:
             raise ValueError(f"retry with conflicting environment for manifest {mid}")
-        if sv != schema_version:
+        if stored_schema != schema_version:
             raise ValueError(f"retry with conflicting schema version for manifest {mid}")
+
+        stored_rows = dict(
+            self.con.execute(
+                "SELECT test_id, blob_hash FROM manifest_entries WHERE manifest_id = ?",
+                (mid,),
+            ).fetchall()
+        )
+        if set(stored_rows) != set(record_tests):
+            raise ValueError(f"corrupt manifest entries for generation {mid}")
+        for tid, trace in record_tests.items():
+            stored = self._read_trace_blob(stored_rows[tid], f"generation {mid}, test {tid}")
+            _assert_raw_subset(trace, stored, tid, mid)
+
+    def _write_publication(self, record: TraceRecord, mid: str, streaming: bool) -> None:
+        """Write one complete hot view and its immutable generation, without committing."""
+        payload = None if streaming else sqlite3.Binary(zlib.compress(record.to_json().encode()))
+        self.con.execute(
+            "INSERT OR REPLACE INTO snapshots VALUES (?, ?, ?, ?, ?)",
+            (
+                record.commit,
+                record.env_fingerprint,
+                record.recorded_at,
+                record.duration_ms_total,
+                payload,
+            ),
+        )
+
+        by_file: dict[str, set[str]] = {}
+        by_sym: dict[tuple[str, str], set[str]] = {}
+        by_dep: dict[str, set[str]] = {}
+        for tid, trace in record.tests.items():
+            for path in trace.coverage:
+                by_file.setdefault(path, set()).add(tid)
+            for path, symbols in trace.symbols.items():
+                for symbol in symbols:
+                    by_sym.setdefault((path, symbol), set()).add(tid)
+            for dep in trace.file_deps:
+                by_dep.setdefault(dep, set()).add(tid)
+        self._write_indexes(record.commit, by_file, by_sym, by_dep, list(record.tests))
+
+        self.con.execute("DELETE FROM trace_manifest WHERE commit_hash = ?", (record.commit,))
+        artifact_hashes: list[str] = []
+        for tid, trace in record.tests.items():
+            body = _trace_blob(trace)
+            blob_hash = hashlib.sha256(body).hexdigest()
+            artifact_hashes.append(blob_hash)
+            self.con.execute(
+                "INSERT OR IGNORE INTO trace_blobs VALUES (?, ?)",
+                (blob_hash, sqlite3.Binary(body)),
+            )
+            self.con.execute(
+                "INSERT OR REPLACE INTO trace_manifest VALUES (?, ?, ?)",
+                (record.commit, tid, blob_hash),
+            )
+
+        universe_hash = hashlib.sha256(json.dumps(sorted(record.tests)).encode()).hexdigest()
+        cur = self.con.execute(
+            "INSERT OR IGNORE INTO manifests (manifest_id, project_id, commit_hash, "
+            "environment_hash, collection_manifest_hash, test_universe_hash, "
+            "run_plan, artifacts_json, schema_version, policy_version, "
+            "status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                mid,
+                "default",
+                record.commit,
+                record.env_fingerprint,
+                None,
+                universe_hash,
+                None,
+                json.dumps(sorted(set(artifact_hashes))),
+                record.schema_version,
+                "v2",
+                "published",
+                time.time_ns(),
+            ),
+        )
+        newly = cur.rowcount == 1
+        if newly:
+            self._write_manifest_entries(mid, record.commit)
+        self._write_trace_delta(record.commit, mid, newly_published=newly)
+
+    def _store_outcomes(self, record: TraceRecord, only: set[str] | None = None) -> None:
+        """Record each real execution at most once, independently of publication."""
+        for trace in record.tests.values():
+            if only is not None and trace.test_id not in only:
+                continue
+            exec_id = _execution_id(record, trace.test_id)
+            if self.con.execute(
+                "SELECT 1 FROM outcomes WHERE execution_id = ? LIMIT 1", (exec_id,)
+            ).fetchone():
+                continue
+            self.con.execute(
+                "INSERT INTO outcomes (commit_hash, test_id, outcome, "
+                "duration_ms, recorded_at, execution_id) VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    record.commit,
+                    trace.test_id,
+                    trace.outcome,
+                    trace.duration_ms,
+                    time.time(),
+                    exec_id,
+                ),
+            )
 
     def _store_raw_runs(self, record: TraceRecord, only: set[str] | None = None) -> None:
         """保存每次运行的原始轨迹。execution_id 幂等：同一 run 的重试不重复。"""
@@ -400,24 +368,13 @@ class SQLiteTraceStore(TraceStore):
             if only is not None and t.test_id not in only:
                 continue
             # 评审 #12：execution_id 幂等——已计入的执行不再重复累计
-            exec_id = (
-                f"{record.run_id or (record.commit + ':' + str(record.recorded_at))}:{t.test_id}"
-            )
+            exec_id = _execution_id(record, t.test_id)
             if self.con.execute(
                 "SELECT 1 FROM trace_runs WHERE execution_id = ? LIMIT 1",
                 (exec_id,),
             ).fetchone():
                 continue
             symset = {(f, s) for f, syms in t.symbols.items() for s in syms}
-            exec_id = (
-                f"{record.run_id or (record.commit + ':' + str(record.recorded_at))}:{t.test_id}"
-            )
-            exists = self.con.execute(
-                "SELECT 1 FROM trace_runs WHERE execution_id = ? LIMIT 1",
-                (exec_id,),
-            ).fetchone()
-            if exists:
-                continue
             run_id = self.con.execute(
                 "SELECT COUNT(*) FROM trace_runs WHERE commit_hash = ? AND test_id = ?",
                 (record.commit, t.test_id),
@@ -434,9 +391,7 @@ class SQLiteTraceStore(TraceStore):
             if only is not None and t.test_id not in only:
                 continue
             # 评审 #12：execution_id 幂等——已计入的执行不再重复累计
-            exec_id = (
-                f"{record.run_id or (record.commit + ':' + str(record.recorded_at))}:{t.test_id}"
-            )
+            exec_id = _execution_id(record, t.test_id)
             if self.con.execute(
                 "SELECT 1 FROM trace_runs WHERE execution_id = ? LIMIT 1",
                 (exec_id,),
@@ -505,88 +460,65 @@ class SQLiteTraceStore(TraceStore):
     def ingest_stream(
         self, commit: str, env_fingerprint: str, run_id: str, records, publish: bool = True
     ) -> int:
-        """P2.1：流式摄入——逐条消费 (nodeid, entry)，只累积索引映射，
-        不构造完整 TraceRecord。返回摄入的测试数。
-        发布视图 snapshots.record_json 为 NULL（读取时从 blob 重建）。"""
-        by_file: dict[str, set[str]] = {}
-        by_sym: dict[tuple[str, str], set[str]] = {}
-        by_dep: dict[str, set[str]] = {}
-        universe: list[str] = []
-        artifact_hashes: list[str] = []
-        n = 0
-        for tid, entry in records:
-            n += 1
-            universe.append(tid)
-            cov = entry.get("coverage", {})
-            syms = entry.get("symbols", {})
-            deps = entry.get("file_deps", [])
-            for f in cov:
-                by_file.setdefault(f, set()).add(tid)
-            for f, ss in syms.items():
-                for s in ss:
-                    by_sym.setdefault((f, s), set()).add(tid)
-            for d in deps:
-                by_dep.setdefault(d, set()).add(tid)
-            body = zlib.compress(
-                json.dumps(
-                    {
-                        "coverage": cov,
-                        "symbols": syms,
-                        "file_deps": deps,
-                    },
-                    sort_keys=True,
-                ).encode()
-            )
-            bh = hashlib.sha256(body).hexdigest()
-            artifact_hashes.append(bh)
-            outcome = entry.get("outcome", "unknown")
-            duration_ms = int(entry.get("duration_s", 0.0) * 1000)
-            trace = TestTrace(
-                test_id=tid,
-                outcome=outcome,
-                duration_ms=duration_ms,
-                coverage=cov,
-                symbols=syms,
-                file_deps=deps,
-            )
-            self._ingest_single_blob(commit, tid, bh, body, trace, run_id)
-        if not publish:
-            return n
-        with self.con:
-            self.con.execute(
-                "INSERT OR REPLACE INTO snapshots VALUES (?, ?, ?, ?, NULL)",
-                (commit, env_fingerprint, time.time(), 0),
-            )
-            self._write_indexes(commit, by_file, by_sym, by_dep, universe)
-            universe_hash = hashlib.sha256(json.dumps(sorted(universe)).encode()).hexdigest()
-            mid = f"m-{commit[:8]}-{run_id or time.time_ns()}"
-            self._conflict_check(universe, artifact_hashes, env_fingerprint, SCHEMA_VERSION, mid)
-            cur = self.con.execute(
-                "INSERT OR IGNORE INTO manifests (manifest_id, project_id, "
-                "commit_hash, environment_hash, collection_manifest_hash, "
-                "test_universe_hash, run_plan, artifacts_json, schema_version, "
-                "policy_version, status, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    mid,
-                    "default",
-                    commit,
-                    env_fingerprint,
-                    None,
-                    universe_hash,
-                    None,
-                    json.dumps(sorted(set(artifact_hashes))),
-                    SCHEMA_VERSION,
-                    "v2",
-                    "published",
-                    time.time_ns(),
-                ),
-            )
-            if cur.rowcount == 1:  # 只有新发布才写不可变清单条目
-                self._write_manifest_entries(mid, commit)
-            newly = cur.rowcount == 1  # 直接从 manifest 插入游标判定
-            self._write_trace_delta(commit, mid, newly_published=newly)
-        return n
+        """Atomically consume and ingest a stream of ``(nodeid, entry)`` pairs.
+
+        The file lock and explicit transaction include generator consumption.
+        Nothing is written until the complete raw run has passed duplicate and
+        same-generation conflict checks.  Distinct runs retain raw evidence and
+        publish the union of surviving old/new traces under the fresh universe.
+        """
+        mid = f"m-{commit[:8]}-{run_id or time.time_ns()}"
+        recorded_at = time.time()
+        with self.publish_lock():
+            self.con.execute("BEGIN IMMEDIATE")
+            try:
+                raw_tests: dict[str, TestTrace] = {}
+                seen_entries: dict[str, str] = {}
+                for tid, entry in records:
+                    # Canonical JSON makes exact chunk retries idempotent while
+                    # ensuring a conflicting duplicate cannot silently overwrite.
+                    fingerprint = json.dumps(entry, sort_keys=True, separators=(",", ":"))
+                    if tid in raw_tests:
+                        if seen_entries[tid] != fingerprint:
+                            raise ValueError(f"conflicting duplicate test ID in stream: {tid}")
+                        continue
+                    seen_entries[tid] = fingerprint
+                    raw_tests[tid] = TestTrace(
+                        test_id=tid,
+                        outcome=entry.get("outcome", "unknown"),
+                        duration_ms=int(entry.get("duration_s", 0.0) * 1000),
+                        coverage=entry.get("coverage", {}),
+                        symbols=entry.get("symbols", {}),
+                        file_deps=entry.get("file_deps", []),
+                    )
+
+                self._conflict_check(raw_tests, env_fingerprint, SCHEMA_VERSION, mid)
+                record = TraceRecord(
+                    schema_version=SCHEMA_VERSION,
+                    commit=commit,
+                    recorded_at=recorded_at,
+                    env_fingerprint=env_fingerprint,
+                    duration_ms_total=0,
+                    tests=raw_tests,
+                    run_id=run_id,
+                )
+                existing = self.get_snapshot(commit) if publish else None
+
+                # Raw evidence and stability are deliberately captured before
+                # _union_fresh_universe mutates the new record.
+                self._update_stability(record)
+                self._store_raw_runs(record)
+                self._store_outcomes(record)
+
+                if publish:
+                    if existing is not None:
+                        record = _union_fresh_universe(existing, record)
+                    self._write_publication(record, mid, streaming=True)
+                self.con.commit()
+            except BaseException:
+                self.con.rollback()
+                raise
+        return len(raw_tests)
 
     def reconstruct_manifest(self, commit: str) -> dict[str, str]:
         """从检查点 + delta 链重建清单。迭代实现 + 环检测（防御性）。
@@ -644,32 +576,18 @@ class SQLiteTraceStore(TraceStore):
         return base
 
     def _write_manifest_entries(self, mid: str, commit: str) -> None:
-        """每次发布把完整清单写入不可变 manifest_entries（重构的权威来源，
-        不被后续发布覆盖——与可变的 trace_manifest 热表分离）。"""
-        with self.con:
-            for tid, bh in self.con.execute(
-                "SELECT test_id, blob_hash FROM trace_manifest WHERE commit_hash = ?",
-                (commit,),
-            ).fetchall():
-                self.con.execute(
-                    "INSERT OR REPLACE INTO manifest_entries VALUES (?, ?, ?)",
-                    (mid, tid, bh),
-                )
+        """Copy the hot view into immutable entries; the caller owns the transaction."""
+        for tid, bh in self.con.execute(
+            "SELECT test_id, blob_hash FROM trace_manifest WHERE commit_hash = ?",
+            (commit,),
+        ).fetchall():
+            self.con.execute(
+                "INSERT OR REPLACE INTO manifest_entries VALUES (?, ?, ?)",
+                (mid, tid, bh),
+            )
 
     def _write_trace_delta(self, commit: str, mid: str, newly_published: bool = True) -> None:
-        """P2.3：只记录相对父清单变化的条目；每第 10 个快照为检查点。
-        父清单由重建函数沿 delta 链回溯，重构深度有界。"""
-        # 父代际按 manifest 创建顺序（严格递增），不能用可变快照的墙钟
-        # 时间——否则重复发布会形成 A<->B 环，重构栈溢出。
-        # 父代际 = 创建顺序上的前一个 manifest（可以是同一 commit 的
-        # 前一次发布；不排除同 commit，否则重复发布的重构链断裂）。
-        # 排除当前 manifest 自身（其 created_at 早于本次调用，否则
-        # parent = 自己，重构自环）
-        # 评审：只有真正的新发布才分配父代际。重试旧 manifest 直接返回，
-        # 不改写 parent、不重置 checkpoint（此前守卫行从未落到函数体）。
-        if not newly_published:
-            return
-        # 评审：只有真正的新发布才分配父代际。重试旧 manifest 直接返回。
+        """Write lineage/deltas without opening a nested transaction."""
         if not newly_published:
             return
         prev = self.con.execute(
@@ -677,45 +595,32 @@ class SQLiteTraceStore(TraceStore):
             "AND manifest_id != ? ORDER BY created_at DESC LIMIT 1",
             (time.time_ns(), mid),
         ).fetchone()
-        parent = prev[0] if prev else None  # parent 存的是 manifest_id
+        parent = prev[0] if prev else None  # parent stores a manifest_id
         current = dict(
             self.con.execute(
                 "SELECT test_id, blob_hash FROM trace_manifest WHERE commit_hash = ?",
                 (commit,),
             ).fetchall()
         )
+        base = self.reconstruct_manifest(parent) if parent else {}
+        self.con.execute(
+            "UPDATE manifests SET parent_commit = ?, is_checkpoint = ? WHERE manifest_id = ?",
+            (parent, 1 if (self._manifest_count_before() - 1) % 10 == 0 else 0, mid),
+        )
         if parent:
-            base = self.reconstruct_manifest(parent)
-        else:
-            base = {}
-        with self.con:
-            self.con.execute(
-                "UPDATE manifests SET parent_commit = ?, is_checkpoint = ? WHERE manifest_id = ?",
-                (
-                    parent,
-                    # 检查点按创建顺序计数（不是字典序哈希比较！）
-                    # 当前 manifest 已被插入：计数需扣除自身，否则首个快照
-                    # 永远成不了检查点（评审实测重构返回空）
-                    1 if (self._manifest_count_before() - 1) % 10 == 0 else 0,
-                    mid,
-                ),
-            )
-            if parent:
-                for tid, bh in current.items():
-                    if base.get(tid) != bh:
-                        self.con.execute(
-                            "INSERT OR REPLACE INTO trace_delta "
-                            "(manifest_id, commit_hash, test_id, blob_hash) "
-                            "VALUES (?, ?, ?, ?)",
-                            (mid, commit, tid, bh),
-                        )
-                # 删除墓碑：父清单有而当前没有的测试，必须显式删除，
-                # 否则重构会复活已删除测试（评审）。
-                for tid in set(base) - set(current):
+            for tid, bh in current.items():
+                if base.get(tid) != bh:
                     self.con.execute(
-                        "INSERT OR REPLACE INTO trace_delta VALUES (?, ?, ?, '')",
-                        (mid, commit, tid),
+                        "INSERT OR REPLACE INTO trace_delta "
+                        "(manifest_id, commit_hash, test_id, blob_hash) "
+                        "VALUES (?, ?, ?, ?)",
+                        (mid, commit, tid, bh),
                     )
+            for tid in set(base) - set(current):
+                self.con.execute(
+                    "INSERT OR REPLACE INTO trace_delta VALUES (?, ?, ?, '')",
+                    (mid, commit, tid),
+                )
 
     def _manifest_count_before(self) -> int:
         """已创建 manifest 数（检查点按创建顺序，不用字典序比较）。"""
@@ -723,37 +628,6 @@ class SQLiteTraceStore(TraceStore):
             "SELECT COUNT(*) FROM manifests WHERE created_at < ?",
             (time.time_ns(),),
         ).fetchone()[0]
-
-    def _ingest_single_blob(self, commit, tid, bh, body, trace, run_id) -> None:
-        with self.con:
-            self.con.execute(
-                "INSERT OR IGNORE INTO trace_blobs VALUES (?, ?)", (bh, sqlite3.Binary(body))
-            )
-            self.con.execute(
-                "INSERT OR REPLACE INTO trace_manifest VALUES (?, ?, ?)", (commit, tid, bh)
-            )
-            exec_id = f"{run_id}:{tid}"
-            if not self.con.execute(
-                "SELECT 1 FROM outcomes WHERE execution_id = ?", (exec_id,)
-            ).fetchone():
-                self.con.execute(
-                    "INSERT INTO outcomes (commit_hash, test_id, outcome, "
-                    "duration_ms, recorded_at, execution_id) VALUES (?, ?, ?, ?, ?, ?)",
-                    (commit, tid, trace.outcome, trace.duration_ms, time.time(), exec_id),
-                )
-            if not self.con.execute(
-                "SELECT 1 FROM trace_runs WHERE execution_id = ?", (exec_id,)
-            ).fetchone():
-                symset = {(f, s) for f, ss in trace.symbols.items() for s in ss}
-                run_num = self.con.execute(
-                    "SELECT COUNT(*) FROM trace_runs WHERE commit_hash = ? AND test_id = ?",
-                    (commit, tid),
-                ).fetchone()[0]
-                self.con.execute(
-                    "INSERT INTO trace_runs (commit_hash, test_id, run_id, symbols, "
-                    "execution_id) VALUES (?, ?, ?, ?, ?)",
-                    (commit, tid, run_num, _pack(symset), exec_id),
-                )
 
     def _write_indexes(self, commit, by_file, by_sym, by_dep, universe) -> None:
         self.con.execute("DELETE FROM trace_files WHERE commit_hash = ?", (commit,))
@@ -777,25 +651,75 @@ class SQLiteTraceStore(TraceStore):
             [(commit, tid) for tid in universe],
         )
 
+    def _read_trace_blob(self, blob_hash: str, context: str) -> dict:
+        """Read and authenticate one trace blob, never skipping damaged entries."""
+        row = self.con.execute(
+            "SELECT body FROM trace_blobs WHERE blob_hash = ?", (blob_hash,)
+        ).fetchone()
+        if row is None or row[0] is None:
+            raise TraceStoreCorruptionError(f"corrupt trace store: missing blob for {context}")
+        body = bytes(row[0])
+        if hashlib.sha256(body).hexdigest() != blob_hash:
+            raise TraceStoreCorruptionError(
+                f"corrupt trace store: blob digest mismatch for {context}"
+            )
+        try:
+            content = json.loads(zlib.decompress(body).decode())
+            if not isinstance(content, dict):
+                raise TypeError("trace payload is not an object")
+            coverage = content["coverage"]
+            symbols = content["symbols"]
+            deps = content["file_deps"]
+            if not isinstance(coverage, dict) or not isinstance(symbols, dict):
+                raise TypeError("invalid coverage or symbols payload")
+            if not isinstance(deps, list):
+                raise TypeError("invalid file dependencies payload")
+        except (KeyError, TypeError, ValueError, UnicodeDecodeError, zlib.error) as exc:
+            raise TraceStoreCorruptionError(
+                f"corrupt trace store: unreadable blob for {context}: {exc}"
+            ) from exc
+        return content
+
     def _reconstruct_from_blobs(self, commit: str) -> TraceRecord | None:
-        rows = self.con.execute(
-            "SELECT test_id, blob_hash FROM trace_manifest WHERE commit_hash = ?",
+        generation = self.con.execute(
+            "SELECT manifest_id, schema_version, test_universe_hash FROM manifests "
+            "WHERE commit_hash = ? AND status = 'published' "
+            "ORDER BY created_at DESC, rowid DESC LIMIT 1",
             (commit,),
-        ).fetchall()
-        if not rows:
-            return None
+        ).fetchone()
+        if generation is not None:
+            mid, schema_version, universe_hash = generation
+            rows = self.con.execute(
+                "SELECT test_id, blob_hash FROM manifest_entries WHERE manifest_id = ?",
+                (mid,),
+            ).fetchall()
+            actual_universe = hashlib.sha256(
+                json.dumps(sorted(tid for tid, _ in rows)).encode()
+            ).hexdigest()
+            if actual_universe != universe_hash:
+                raise TraceStoreCorruptionError(
+                    f"corrupt trace store: incomplete manifest entries for generation {mid}"
+                )
+        else:
+            # Only pre-generation databases use the mutable hot manifest.
+            mid = None
+            schema_version = SCHEMA_VERSION
+            rows = self.con.execute(
+                "SELECT test_id, blob_hash FROM trace_manifest WHERE commit_hash = ?",
+                (commit,),
+            ).fetchall()
+            if not rows:
+                return None
         meta = self.con.execute(
             "SELECT env_fingerprint, recorded_at FROM snapshots WHERE commit_hash = ?",
             (commit,),
         ).fetchone()
         tests: dict[str, TestTrace] = {}
-        for tid, bh in rows:
-            body = self.con.execute(
-                "SELECT body FROM trace_blobs WHERE blob_hash = ?", (bh,)
-            ).fetchone()
-            if not body:
-                continue
-            content = json.loads(zlib.decompress(bytes(body[0])).decode())
+        for tid, blob_hash in rows:
+            context = (
+                f"generation {mid}, test {tid}" if mid else f"legacy commit {commit}, test {tid}"
+            )
+            content = self._read_trace_blob(blob_hash, context)
             tests[tid] = TestTrace(
                 test_id=tid,
                 outcome="unknown",
@@ -805,7 +729,7 @@ class SQLiteTraceStore(TraceStore):
                 file_deps=content["file_deps"],
             )
         return TraceRecord(
-            schema_version=SCHEMA_VERSION,
+            schema_version=schema_version,
             commit=commit,
             recorded_at=meta[1] if meta else 0.0,
             env_fingerprint=meta[0] if meta else "",
@@ -1320,6 +1244,7 @@ class SQLiteTraceStore(TraceStore):
                     "symbol_index",
                     "dep_index",
                     "test_universe",
+                    "trace_manifest",
                     "trace_runs",
                     "pending_snapshots",
                 ):
@@ -1414,18 +1339,33 @@ def _union_records(old: TraceRecord, new: TraceRecord) -> TraceRecord:
     return merged
 
 
-def _artifact_hashes_of(record: TraceRecord) -> list[str]:
-    out = []
-    for t in record.tests.values():
-        body = zlib.compress(
-            json.dumps(
-                {
-                    "coverage": t.coverage,
-                    "symbols": t.symbols,
-                    "file_deps": t.file_deps,
-                },
-                sort_keys=True,
-            ).encode()
-        )
-        out.append(hashlib.sha256(body).hexdigest())
-    return out
+def _execution_id(record: TraceRecord, test_id: str) -> str:
+    """The same execution identity for outcomes, raw runs, and stability."""
+    run_key = record.run_id or f"{record.commit}:{record.recorded_at}"
+    return f"{run_key}:{test_id}"
+
+
+def _trace_blob(trace: TestTrace) -> bytes:
+    """Canonical content-addressed trace payload (outcomes are deliberately excluded)."""
+    return zlib.compress(
+        json.dumps(
+            {
+                "coverage": trace.coverage,
+                "symbols": trace.symbols,
+                "file_deps": trace.file_deps,
+            },
+            sort_keys=True,
+        ).encode()
+    )
+
+
+def _assert_raw_subset(trace: TestTrace, stored: dict, test_id: str, mid: str) -> None:
+    """Allow raw-run subsets of a union, but never different per-file ownership."""
+    for path, lines in trace.coverage.items():
+        if path not in stored["coverage"] or not set(lines).issubset(stored["coverage"][path]):
+            raise ValueError(f"retry with conflicting coverage for {test_id} on {mid}")
+    for path, symbols in trace.symbols.items():
+        if path not in stored["symbols"] or not set(symbols).issubset(stored["symbols"][path]):
+            raise ValueError(f"retry with conflicting symbols for {test_id} on {mid}")
+    if not set(trace.file_deps).issubset(stored["file_deps"]):
+        raise ValueError(f"retry with conflicting dependencies for {test_id} on {mid}")
