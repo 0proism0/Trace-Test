@@ -77,5 +77,6 @@ tbs select --lazy main..branch  # select via SQL indexes (no snapshot JSON)
 - Not ML-decided skipping: the model only ranks (shadow mode).
 - Not yet TB-certified: protocol components exist; real TB certification
   requires a real TB environment.
-- PostgreSQL CLI operation, end-to-end generation-based reader routing, and
-  bounded total artifact retention are not production-ready.
+- PostgreSQL CLI operation, multi-writer generation coordination, and bounded
+  total artifact retention are not production-ready. SQLite readers resolve
+  published generations through the local pointer.

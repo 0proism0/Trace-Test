@@ -95,6 +95,14 @@ def test_xdist_still_reconciles_the_full_collection(monkeypatch, tmp_path):
     assert set(record.tests) == set(test_ids)
 
 
+def test_xdist_missing_trace_is_rejected(monkeypatch, tmp_path):
+    test_ids = ["tests/test_a.py::test_a", "tests/test_b.py::test_b"]
+    _stub_record_run(monkeypatch, tmp_path, test_ids[:1], test_ids)
+
+    with pytest.raises(RuntimeError, match="1 missing.*snapshot rejected"):
+        runner.run_and_record(str(tmp_path), python="python", pytest_args=["-n", "2"])
+
+
 def test_partial_stream_is_rejected_before_ingestion(monkeypatch, tmp_path):
     selected = "tests/test_cart.py::test_subtotal"
     other = "tests/test_auth.py::test_login"
@@ -185,13 +193,19 @@ def test_audit_worktree_is_allowed_and_never_publishes_snapshot(monkeypatch, tmp
         full_run=True, tests=[], snapshot_commit=None, canaries=[], notes=[]
     )
     monkeypatch.setattr(cli, "_resolve_selection", lambda args: (diff, selection))
+    monkeypatch.setattr(cli, "capture_worktree_patch", lambda repo, base: "patch")
     finalized = []
+    created = []
 
     class AuditStore:
         def create_audit(self, *args, **kwargs):
+            created.append(kwargs)
             return 7
 
         def put_outcomes(self, *args, **kwargs):
+            pass
+
+        def log_canaries(self, *args):
             pass
 
         def flaky_tests(self, **kwargs):
@@ -215,4 +229,54 @@ def test_audit_worktree_is_allowed_and_never_publishes_snapshot(monkeypatch, tmp
     monkeypatch.setattr(cli, "_store", lambda repo: AuditStore())
 
     assert cli.main(["audit", "base", "--repo", str(tmp_path)]) == 0
+    assert created[0]["worktree_patch"] == "patch"
     assert finalized and finalized[0][0] == 7
+
+
+def test_filtered_record_cli_never_publishes_snapshot(monkeypatch, tmp_path):
+    monkeypatch.setattr(cli, "_require_clean_worktree", lambda repo: None)
+    seen = []
+
+    def reject(*args, **kwargs):
+        seen.append(kwargs)
+        raise RuntimeError("incomplete recording: snapshot rejected")
+
+    monkeypatch.setattr(cli, "run_and_record", reject)
+
+    class Store:
+        def put_snapshot(self, *args, **kwargs):
+            pytest.fail("filtered recording published a snapshot")
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(cli, "_store", lambda repo: Store())
+    with pytest.raises(RuntimeError, match="snapshot rejected"):
+        cli.main(["record", "--repo", str(tmp_path), "--pytest-args=-k smoke"])
+    assert seen[0]["pytest_args"] == ["-k", "smoke"]
+
+
+def test_filtered_audit_cli_writes_no_audit_or_outcomes(monkeypatch, tmp_path):
+    diff = SimpleNamespace(base="base", head="WORKTREE")
+    selection = SimpleNamespace(
+        full_run=False, tests=[], snapshot_commit=None, canaries=[], notes=[]
+    )
+    monkeypatch.setattr(cli, "_resolve_selection", lambda args: (diff, selection))
+    monkeypatch.setattr(
+        cli,
+        "run_and_record",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            RuntimeError("incomplete recording: snapshot rejected")
+        ),
+    )
+
+    class Store:
+        def create_audit(self, *args, **kwargs):
+            pytest.fail("filtered audit created an audit row")
+
+        def put_outcomes(self, *args, **kwargs):
+            pytest.fail("filtered audit wrote outcomes")
+
+    monkeypatch.setattr(cli, "_store", lambda repo: Store())
+    with pytest.raises(RuntimeError, match="snapshot rejected"):
+        cli.main(["audit", "base", "--repo", str(tmp_path), "--pytest-args=-k smoke"])

@@ -5,7 +5,7 @@ Policy rules (each firing is logged into the explanation):
   R1  test_code changed          -> select that test file's tests
   R2  config change              -> tests with a recorded read-dependency on the
                                     file; .env*/settings stay select-all
-  R2b data/unknown change        -> select ALL (no dependency info)
+  R2b data/unknown change        -> full run (collection may also change)
   R3  delete/rename of code      -> covering tests + static referencers
   R4  no snapshot / env change   -> full run (fallback)
   R5  collection-time file       -> static name-reference index: files that
@@ -22,6 +22,7 @@ Falls back to Phase-1 file-level behavior when the snapshot predates v2
 from __future__ import annotations
 
 import ast
+import copy
 import hashlib
 import random
 import subprocess
@@ -61,6 +62,11 @@ class Selection:
     notes: list[str] = field(default_factory=list)
     canaries: list[str] = field(default_factory=list)
     snapshot_commit: str | None = None
+
+
+def full_run_selection(note: str, snapshot_commit: str | None = None) -> Selection:
+    """Conservative execution decision used by every safety fallback."""
+    return Selection([], full_run=True, reasons={}, notes=[note], snapshot_commit=snapshot_commit)
 
 
 class _Ctx:
@@ -258,18 +264,19 @@ def select(
                 notes=["R4: env fingerprint changed -> full run"],
                 snapshot_commit=commit,
             )
-        return _select_with_ctx(
-            LazyCtx(diff, store, repo, commit, python=python),
-            canary_rate,
-            seed,
-            rotate_canaries,
-            recent_canaries,
-            as_of=as_of,
-        )
+        if store._hot_indexes_match_visible_generation(commit, as_of):
+            return _select_with_ctx(
+                LazyCtx(diff, store, repo, commit, python=python),
+                canary_rate,
+                seed,
+                rotate_canaries,
+                recent_canaries,
+                as_of=as_of,
+            )
     # R4: snapshot resolution.  A damaged generation is never a partial trace:
     # fail closed to a full run while direct store readers get the corruption detail.
     try:
-        snapshot = store.nearest_snapshot(repo, diff.base)
+        snapshot = store.nearest_snapshot(repo, diff.base, as_of=as_of)
     except TraceStoreCorruptionError as exc:
         return Selection(
             [],
@@ -277,9 +284,6 @@ def select(
             reasons={},
             notes=[f"R4: {exc} -> full run"],
         )
-
-    if as_of is not None and snapshot is not None and snapshot.recorded_at >= as_of:
-        snapshot = None
 
     if snapshot is None:
         return Selection(
@@ -381,8 +385,10 @@ def _select_rules(
                 else:
                     _require_full_run(f"R2: {c.path} has no recorded readers -> full run")
         elif c.kind in (FileKind.DATA, FileKind.UNKNOWN):
-            notes.append(f"R2b: non-code file {c.path} ({c.kind.value}) -> select all")
-            add(ctx.all_tests, f"R2b: {c.kind.value} file changed ({c.path})")
+            _require_full_run(
+                f"R2b: non-code file {c.path} ({c.kind.value}) may affect "
+                "test collection -> full run"
+            )
 
     # ---- R1: changed tests select themselves ------------------------------
     for c in diff.by_kind(FileKind.TEST_CODE):
@@ -461,15 +467,9 @@ def _test_universe(source: str | None) -> dict[str, tuple[str, ...]] | None:
         for node in body:
             if isinstance(node, ast.ClassDef):
                 qualname = f"{prefix}{node.name}"
-                signature = ast.dump(
-                    ast.ClassDef(
-                        name=node.name,
-                        bases=node.bases,
-                        keywords=node.keywords,
-                        body=[],
-                        decorator_list=node.decorator_list,
-                    )
-                )
+                signature_node = copy.deepcopy(node)
+                signature_node.body = []
+                signature = ast.dump(signature_node)
                 visit(node.body, f"{qualname}.", (*class_context, signature))
             elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 qualname = f"{prefix}{node.name}"
@@ -497,6 +497,8 @@ def _select_changed_test(ctx: _Ctx, c) -> None:
 
     old_src = ctx._src_old.get(c.path)
     new_src = ctx._src_new.get(c.path)
+    if old_src is None or new_src is None:
+        _require_full_run(f"R1: missing source evidence for {c.path} -> full run")
     change = semantic_diff(old_src, new_src)
     if change.parse_error:
         _require_full_run(f"R1: test collection may fail ({c.path} is unparseable) -> full run")
@@ -539,6 +541,8 @@ def _select_modified(ctx: _Ctx, c, add, notes) -> None:
 
     old_src = ctx._src_old.get(c.path)
     new_src = ctx._src_new.get(c.path)
+    if new_src is None or (c.status != "A" and old_src is None):
+        _require_full_run(f"R6: missing source evidence for {c.path} ({c.status}) -> full run")
     change = semantic_diff(old_src, new_src)
 
     if change.parse_error:
@@ -604,8 +608,21 @@ def _select_modified(ctx: _Ctx, c, add, notes) -> None:
             targets = ctx.tests_touching_refs(refs)
             add(targets, f"R3: references deleted symbol {sym}")
 
-    # pure additions: nothing can call new code yet; the diff's own test
-    # changes (if any) were selected by R1.
+    # Definitions can execute decorators, defaults, metaclasses, and class
+    # bodies while the module is imported, even when their bodies are never called.
+    if change.added:
+        importers = ctx.static_index().importers_of(c.path, transitive_depth=2)
+        targets = ctx.coverers_of_file(c.path) | ctx.tests_touching_files(importers)
+        if targets:
+            add(
+                targets,
+                f"R6: added definitions in {c.path} execute at import -> "
+                "coverers + importers (depth<=2)",
+            )
+        else:
+            _require_full_run(
+                f"R6: added definitions in {c.path} have no reliable importers -> full run"
+            )
 
 
 def _select_module_level(ctx: _Ctx, c, change, add, notes) -> None:

@@ -93,6 +93,38 @@ def parse_unified_patch(text: str, base: str) -> DiffResult:
     return result
 
 
+def capture_worktree_patch(repo: str, base: str) -> str:
+    """Capture tracked and untracked worktree content as an applicable patch."""
+    patches = [_git(repo, "diff", "--binary", "--full-index", "-M", base)]
+    untracked = _git(repo, "ls-files", "--others", "--exclude-standard", "-z")
+    for raw_path in untracked.split("\0"):
+        if not raw_path:
+            continue
+        proc = subprocess.run(
+            [
+                "git",
+                "-C",
+                repo,
+                "diff",
+                "--binary",
+                "--full-index",
+                "--no-index",
+                "--",
+                "/dev/null",
+                raw_path,
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        if proc.returncode not in (0, 1):
+            raise subprocess.CalledProcessError(
+                proc.returncode, proc.args, output=proc.stdout, stderr=proc.stderr
+            )
+        patches.append(proc.stdout)
+    return "".join(patches)
+
+
 def get_diff(
     repo: str,
     base: str,

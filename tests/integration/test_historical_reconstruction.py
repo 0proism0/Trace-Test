@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from tbs.diff.git_diff import capture_worktree_patch
 from tbs.predict.features import build_dataset
 from tbs.predict.historical import reconstructed_audit
 from tbs.predict.replay import replay
@@ -89,6 +90,69 @@ def test_worktree_training_and_replay_ignore_later_checkout(tmp_path, monkeypatc
     assert "return 99" in (repo / "app/mod.py").read_text()
     assert len(_git(repo, "worktree", "list", "--porcelain").split("worktree ")) == 2
     store.close()
+
+
+def test_worktree_audit_preserves_untracked_and_binary_files_for_replay_and_training(
+    tmp_path, monkeypatch
+):
+    repo, base = _repo(tmp_path)
+    (repo / "app/mod.py").write_text("def f():\n    return 2\n")
+    new_test = repo / "tests/test_new.py"
+    new_test.write_text("def test_new():\n    assert False\n")
+    binary = repo / "assets/blob.bin"
+    binary.parent.mkdir()
+    binary.write_bytes(b"\x00\x01\xff\x80PNG")
+    (repo / "empty.py").write_bytes(b"")
+    patch = capture_worktree_patch(str(repo), base)
+
+    assert "GIT binary patch" in patch
+    with reconstructed_audit(str(repo), base, base, patch) as (historical_repo, diff):
+        historical = Path(historical_repo)
+        assert (historical / "tests/test_new.py").read_text() == new_test.read_text()
+        assert (historical / "assets/blob.bin").read_bytes() == binary.read_bytes()
+        assert (historical / "empty.py").read_bytes() == b""
+        assert {c.path: c.status for c in diff.changes} == {
+            "app/mod.py": "M",
+            "assets/blob.bin": "A",
+            "empty.py": "A",
+            "tests/test_new.py": "A",
+        }
+
+    store = SQLiteTraceStore(tmp_path / "traces.db")
+    _snapshot(store, base)
+    prediction = time.time()
+    aid = store.create_audit(base, "saved-worktree", base, base, prediction, worktree_patch=patch)
+    existing_id = "tests/test_app.py::test_f"
+    new_id = "tests/test_new.py::test_new"
+    store.put_outcomes(base, {existing_id: ("passed", 1), new_id: ("failed", 1)}, audit_id=aid)
+    store.finalize_audit(aid, True, 2, 1, [], [])
+
+    (repo / "app/mod.py").write_text("def unrelated():\n    return 99\n")
+    new_test.unlink()
+    binary.unlink()
+    (repo / "empty.py").unlink()
+    monkeypatch.setattr("tbs.select.engine.env_fingerprint", lambda _repo: "fp")
+
+    X, y, meta = build_dataset(store, str(repo))
+    assert y == [0, 1]
+    assert meta == [(f"audit:{aid}", existing_id), (f"audit:{aid}", new_id)]
+    assert X[1][-1] == 1.0
+
+    report = replay(store, str(repo))
+    assert report.errors == []
+    assert len(report.rows) == 1
+    assert report.rows[0].selected == 2
+    assert report.rows[0].failures == 1
+    assert report.rows[0].missed == []
+    store.close()
+
+
+def test_empty_worktree_patch_is_not_a_committed_range(tmp_path):
+    repo, base = _repo(tmp_path)
+    with reconstructed_audit(str(repo), base, base, "") as (historical_repo, diff):
+        assert historical_repo != str(repo)
+        assert diff.head == "WORKTREE"
+        assert diff.changes == []
 
 
 def test_reconstruction_preserves_delete_and_rename(tmp_path):

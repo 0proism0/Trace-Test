@@ -36,13 +36,14 @@ def test_repeat_recording_still_unions_existing_test_traces(tmp_path):
     """同一 commit 重复录制：仍存在测试的轨迹取并集（稳定性语义不变）。"""
     from tbs.recorder.runner import TraceRecord
 
-    def rec(symbols):
+    def rec(symbols, run_id):
         return TraceRecord(
             schema_version=2,
             commit="c1",
             recorded_at=1.0,
             env_fingerprint="fp",
             duration_ms_total=1,
+            run_id=run_id,
             tests={
                 "t": TestTrace(
                     test_id="t", outcome="passed", duration_ms=1, symbols={"a.py": symbols}
@@ -51,8 +52,8 @@ def test_repeat_recording_still_unions_existing_test_traces(tmp_path):
         )
 
     store = SQLiteTraceStore(tmp_path / "t.db")
-    store.put_snapshot(rec(["f"]))
-    store.put_snapshot(rec(["f", "g"]))
+    store.put_snapshot(rec(["f"], "run-1"))
+    store.put_snapshot(rec(["f", "g"], "run-2"))
     snap = store.get_snapshot("c1")
     assert snap.tests["t"].symbols["a.py"] == ["f", "g"]
     store.close()

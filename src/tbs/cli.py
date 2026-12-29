@@ -5,30 +5,32 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import time
 from pathlib import Path
 
-from tbs.diff.git_diff import get_diff
+from tbs.diff.git_diff import capture_worktree_patch, get_diff
 from tbs.predict.features import FeatureExtractor
 from tbs.predict.model import LogisticModel  # noqa: F401 (re-export for scripts)
 from tbs.predict.replay import format_report, replay
 from tbs.predict.train import load_model, train
 from tbs.recorder.delta import record as record_delta
-from tbs.recorder.runner import run_and_record
+from tbs.recorder.runner import PytestRunError, run_and_record, run_and_record_result
 from tbs.report.stats import (
     fisher_exact_greater,
     format_risk,
     holm_reject,
     unseen_probability_bound,
 )
+from tbs.select.engine import full_run_selection
 from tbs.select.engine import select as run_select
 from tbs.store.db import SQLiteTraceStore
 
 
 def _store(repo: str):
-    """Store factory: Postgres when TBS_PG_DSN is set (Phase 5), else SQLite."""
+    """Return SQLite; the experimental PostgreSQL prototype is not CLI-compatible."""
     import os
 
     dsn = os.environ.get("TBS_PG_DSN")
@@ -167,12 +169,7 @@ def _cmd_audit(args: argparse.Namespace) -> int:
     )
     worktree_patch = None
     if diff.head == "WORKTREE":
-        worktree_patch = subprocess.run(
-            ["git", "-C", str(repo), "diff", diff.base],
-            check=False,
-            capture_output=True,
-            text=True,
-        ).stdout
+        worktree_patch = capture_worktree_patch(str(repo), base_resolved)
     audit_id = store.create_audit(
         record.commit,
         args.range,
@@ -188,6 +185,7 @@ def _cmd_audit(args: argparse.Namespace) -> int:
         {t.test_id: (t.outcome, t.duration_ms) for t in record.tests.values()},
         audit_id=audit_id,
     )
+    store.log_canaries(diff.head, [t for t in sel.canaries if t in record.tests])
     # DeFlaker rule: a failure of a QUARANTINED-FLAKY test that was not
     # trace-relevant to this change is label noise, not a missed regression —
     # no selector could 'catch' a random failure. Tracked separately.
@@ -324,22 +322,53 @@ def _cmd_stats(args: argparse.Namespace) -> int:
 
 
 def _resolve_selection(args: argparse.Namespace):
+    """Resolve a selection without recording speculative execution evidence."""
     diff = get_diff(repo=args.repo, base=_base(args.range), head=_head(args.range))
     store = _store(args.repo)
-    sel = run_select(
-        diff,
-        store,
-        repo=args.repo,
-        canary_rate=args.canary_rate,
-        seed=args.seed,
-        rotate_canaries=getattr(args, "rotate_canaries", False),
-        recent_canaries=store.recent_canaries(),  # 久未抽查优先（评审 #4）
-        lazy=getattr(args, "lazy", False),  # CLI --lazy 转发（评审 #3）
-        python=getattr(args, "python", None),
-    )
-    store.log_canaries(diff.head, sel.canaries)  # 跨轮探索历史
-    store.close()
+    try:
+        sel = run_select(
+            diff,
+            store,
+            repo=args.repo,
+            canary_rate=args.canary_rate,
+            seed=args.seed,
+            rotate_canaries=getattr(args, "rotate_canaries", False),
+            recent_canaries=store.recent_canaries(),  # 久未抽查优先（评审 #4）
+            lazy=getattr(args, "lazy", False),  # CLI --lazy 转发（评审 #3）
+            python=getattr(args, "python", None),
+        )
+    finally:
+        store.close()
     return diff, sel
+
+
+def _resolve_selection_fail_open(args: argparse.Namespace):
+    """Selection failures affect execution commands by running more tests."""
+    try:
+        return _resolve_selection(args)
+    except (OSError, RuntimeError, ValueError, sqlite3.Error, subprocess.SubprocessError) as exc:
+        note = f"selection failed ({type(exc).__name__}: {exc}) -> full run"
+        print(f"# WARNING: {note}", file=sys.stderr)
+        return None, full_run_selection(note)
+
+
+def _persist_run_evidence(repo: str, diff, selection, record) -> None:
+    """Persist outcomes/canaries only after execution; never publish a snapshot."""
+    try:
+        store = _store(repo)
+        try:
+            store.put_outcomes(
+                record.commit,
+                {t.test_id: (t.outcome, t.duration_ms) for t in record.tests.values()},
+            )
+            executed_canaries = [t for t in selection.canaries if t in record.tests]
+            canary_commit = diff.head if diff is not None else record.commit
+            store.log_canaries(canary_commit, executed_canaries)
+        finally:
+            store.close()
+    except (OSError, RuntimeError, ValueError, sqlite3.Error, subprocess.SubprocessError) as exc:
+        # Post-execution evidence must not re-run tests or mask pytest's status.
+        print(f"# WARNING: could not persist run evidence: {exc}", file=sys.stderr)
 
 
 def _cmd_select(args: argparse.Namespace) -> int:
@@ -362,7 +391,7 @@ def _cmd_select(args: argparse.Namespace) -> int:
             print(f"# FULL RUN {note}", file=sys.stderr)
         return 0
 
-    _diff, sel = _resolve_selection(args)
+    _diff, sel = _resolve_selection_fail_open(args)
     if args.json:
         print(
             json.dumps(
@@ -405,24 +434,30 @@ def _cmd_run(args: argparse.Namespace) -> int:
         )
         return proc.returncode
 
-    _diff, sel = _resolve_selection(args)
+    diff, sel = _resolve_selection_fail_open(args)
     for note in sel.notes:
         print(f"# {note}", file=sys.stderr)
 
-    cmd = [args.python or sys.executable, "-m", "pytest", f"--rootdir={repo}", "-q"]
-    if sel.full_run:
+    full_run = sel.full_run or not sel.tests
+    if full_run:
         print("# full run (see notes above)", file=sys.stderr)
     else:
-        if not sel.tests:
-            print("# no tests selected — nothing to run", file=sys.stderr)
-            return 0
-        cmd += sel.tests
         print(
             f"# running {len(sel.tests)} selected tests ({len(sel.canaries)} canaries)",
             file=sys.stderr,
         )
-    proc = subprocess.run(cmd, cwd=repo, check=False)
-    return proc.returncode
+    try:
+        result = run_and_record_result(
+            str(repo),
+            python=args.python or sys.executable,
+            pytest_args=None if full_run else sel.tests,
+            expected_test_ids=None if full_run else sel.tests,
+            echo=True,
+        )
+    except PytestRunError as exc:
+        return exc.returncode
+    _persist_run_evidence(str(repo), diff, sel, result.record)
+    return result.returncode
 
 
 def _cmd_train(args: argparse.Namespace) -> int:

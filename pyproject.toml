@@ -14,7 +14,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["hypothesis", "ruff", "mypy", "pytest-xdist", "numpy", "scipy"]
+dev = ["hypothesis", "ruff==0.17.6", "mypy==2.4.1", "pytest-xdist", "numpy", "scipy"]
 postgres = ["pg8000"]
 ml = ["numpy", "scipy"]
 

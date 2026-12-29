@@ -90,4 +90,6 @@ jobs:
 - **Watch `tbs stats --risk`**: the 95% upper bound only tightens with audit
   volume (~3,000 clean audits for a ≤ 0.1% claim). Budget the nightly job.
 - **Canary rate** stays ≥ 3–5% forever: it is the exploration data that keeps
-  traces and (future) ML honest.
+  traces and (future) ML honest. Canaries are logged only after `tbs run` or
+  `tbs audit` actually executes them; `tbs select` does not log speculative
+  executions, although selection may maintain local analysis caches.

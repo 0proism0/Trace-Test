@@ -83,8 +83,8 @@ currently supported deployment.
 
 - The Postgres backend is untested against a live server in this environment
   and is gated off for CLI use; only a direct-store prototype exists.
-- The standalone generation pointer is not wired to reader visibility, and
-  retention does not yet bound immutable artifact history.
+- SQLite readers use the generation pointer, but multi-writer coordination is
+  not wired to a server and retention does not yet bound immutable history.
 - A purpose-built `sys.monitoring` collector could cut recording overhead
   further; per-test start/stop is still the recording cost floor.
 - Cross-repo monorepo sharding *by package* (rather than by test count) is a

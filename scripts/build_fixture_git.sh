@@ -27,39 +27,53 @@ mkreg() {  # mkreg <branch> <message>
   git checkout -q -b "$1" main
 }
 
+replace() {  # replace <file> <exact-old-text> <new-text>
+  python3 - "$1" "$2" "$3" <<'PY'
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1])
+source = path.read_text()
+old, new = sys.argv[2:]
+if source.count(old) != 1:
+    raise SystemExit(f"expected exactly one occurrence of {old!r} in {path}")
+path.write_text(source.replace(old, new))
+PY
+}
+
 # reg-01: direct logic break — discount rate change
 mkreg reg-01-discount-rate "break: raise discount rate"
-sed -i '' 's/DISCOUNT_RATE = 0.10/DISCOUNT_RATE = 0.15/' app/constants.py
+replace app/constants.py 'DISCOUNT_RATE = 0.10' 'DISCOUNT_RATE = 0.15'
 git commit -qam "break: raise discount rate to 15%"
 
 # reg-02: direct logic break — tax rate change
 mkreg reg-02-tax-rate "break: raise tax rate"
-sed -i '' 's/TAX_RATE = 0.08/TAX_RATE = 0.10/' app/constants.py
+replace app/constants.py 'TAX_RATE = 0.08' 'TAX_RATE = 0.10'
 git commit -qam "break: raise tax rate to 10%"
 
 # reg-03: direct logic break — lockout comparison flipped
 mkreg reg-03-lockout "break: off-by-one in lockout"
-sed -i '' 's/attempts >= MAX_LOGIN_ATTEMPTS/attempts > MAX_LOGIN_ATTEMPTS/' app/auth.py
+replace app/auth.py 'attempts >= MAX_LOGIN_ATTEMPTS' 'attempts > MAX_LOGIN_ATTEMPTS'
 git commit -qam "break: off-by-one in account lockout"
 
 # reg-04: distant dependency — order confirmation subject constant
 mkreg reg-04-subject-constant "break: rename order subject"
-sed -i '' 's/ORDER_CONFIRMED_SUBJECT = "Your order is confirmed"/ORDER_CONFIRMED_SUBJECT = "Order confirmed!"/' app/constants.py
+replace app/constants.py 'ORDER_CONFIRMED_SUBJECT = "Your order is confirmed"' 'ORDER_CONFIRMED_SUBJECT = "Order confirmed!"'
 git commit -qam "break: change order confirmation subject text"
 
 # reg-05: distant dependency — welcome message constant
 mkreg reg-05-welcome-constant "break: change welcome message"
-sed -i '' 's/WELCOME_MESSAGE = "Welcome to DemoShop!"/WELCOME_MESSAGE = "Hi there!"/' app/constants.py
+replace app/constants.py 'WELCOME_MESSAGE = "Welcome to DemoShop!"' 'WELCOME_MESSAGE = "Hi there!"'
 git commit -qam "break: change welcome message text"
 
 # reg-06: config change — settings.yaml smtp host
 mkreg reg-06-config-yaml "break: change smtp host"
-sed -i '' 's/smtp_host: localhost/smtp_host: mail.example.com/' config/settings.yaml
+replace config/settings.yaml 'smtp_host: localhost' 'smtp_host: mail.example.com'
 git commit -qam "break: change smtp host in settings.yaml"
 
 # reg-07: config change — .env.example (no test reads it)
 mkreg reg-07-config-env "change: tweak .env.example"
-sed -i '' 's/DEBUG=false/DEBUG=true/' .env.example
+replace .env.example 'DEBUG=false' 'DEBUG=true'
 git commit -qam "change: enable debug in .env.example"
 
 # reg-08: delete a function
@@ -74,7 +88,7 @@ git commit -qam "break: delete inventory.release()"
 
 # reg-09: rename a public function without updating callers
 mkreg reg-09-rename-send "break: rename notifications.send"
-sed -i '' 's/^def send(/def send_message(/' app/notifications.py
+replace app/notifications.py 'def send(' 'def send_message('
 git commit -qam "break: rename notifications.send -> send_message (callers not updated)"
 
 # reg-10: wide utility change — break db.update
@@ -91,18 +105,20 @@ git commit -qam "break: db.update replaces row instead of merging"
 
 # reg-11: symbol discrimination — break cart.item_count only
 mkreg reg-11-item-count "break: item_count sums price not qty"
-sed -i '' 's/return sum(i\["qty"\] for i in cart\["items"\])/return sum(int(i["price"]) for i in cart["items"])/' app/cart.py
+replace app/cart.py 'return sum(i["qty"] for i in cart["items"])' 'return sum(int(i["price"]) for i in cart["items"])'
 git commit -qam "break: item_count returns price sum"
 
 # reg-12: symbol discrimination — break inventory.available only
 mkreg reg-12-available "break: available ignores reservations"
 # anchor to end-of-line so check_stock's '... >= qty' line is NOT touched
-sed -i '' 's/^    return item\["qty"\] - item\["reserved"\]$/    return item["qty"]/' app/inventory.py
+replace app/inventory.py '    return item["qty"] - item["reserved"]
+' '    return item["qty"]
+'
 git commit -qam "break: available() ignores reserved"
 
 # reg-13: symbol discrimination — break notifications.sent_to only
 mkreg reg-13-sent-to "break: sent_to returns all notifications"
-sed -i '' 's/if n\["user_id"\] == user_id\]/if True]/' app/notifications.py
+replace app/notifications.py 'if n["user_id"] == user_id]' 'if True]'
 git commit -qam "break: sent_to filter removed"
 
 # reg-14: symbol discrimination — break payments.order_history only
@@ -119,7 +135,7 @@ git commit -qam "break: order_history always empty"
 
 # reg-15: no-op change — comment only (must select ~nothing)
 mkreg reg-15-comment-only "chore: clarify subtotal docstring"
-sed -i '' 's/def subtotal(cart_id: str) -> float:/def subtotal(cart_id: str) -> float:  # sums item prices/' app/cart.py
+replace app/cart.py 'def subtotal(cart_id: str) -> float:' 'def subtotal(cart_id: str) -> float:  # sums item prices'
 git commit -qam "chore: comment-only change to cart.subtotal"
 
 git checkout -q main

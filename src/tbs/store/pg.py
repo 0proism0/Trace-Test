@@ -1,11 +1,9 @@
-"""Postgres trace store (Phase 5) — the distributed-storage backend.
+"""Experimental direct-store PostgreSQL prototype (Phase 5).
 
-Activated by setting TBS_PG_DSN (e.g. postgresql://user:pass@host:5432/tbs).
-Uses pg8000 (pure Python, no native deps). Implements the same interface as
-SQLiteTraceStore, so nothing above the store changes (PLAN §5.1).
-
-EXPERIMENTAL: exercised only when a DSN is available (tests skip otherwise).
-Data is stored zlib-compressed exactly like the SQLite backend.
+Uses pg8000 (pure Python, no native deps) and zlib-compressed data. This is not
+feature-compatible with the current SQLite CLI contract: the CLI deliberately
+rejects TBS_PG_DSN rather than exposing partial recording, audit, or selection
+semantics. Direct-store tests run only when a live DSN is available.
 """
 
 from __future__ import annotations
@@ -120,8 +118,13 @@ class PostgresTraceStore(TraceStore):
                 (record.commit, t.test_id, t.outcome, t.duration_ms, time.time()),
             )
 
-    def get_snapshot(self, commit: str) -> TraceRecord | None:
-        rows = self._exec("SELECT record_json FROM snapshots WHERE commit_hash = ?", (commit,))
+    def get_snapshot(self, commit: str, as_of: float | None = None) -> TraceRecord | None:
+        sql = "SELECT record_json FROM snapshots WHERE commit_hash = ?"
+        params: tuple = (commit,)
+        if as_of is not None:
+            sql += " AND recorded_at < ?"
+            params = (commit, as_of)
+        rows = self._exec(sql, params)
         return TraceRecord.from_json(zlib.decompress(bytes(rows[0][0])).decode()) if rows else None
 
     def nearest_snapshot(
@@ -155,7 +158,7 @@ class PostgresTraceStore(TraceStore):
             have = {r[0] for r in self._exec("SELECT commit_hash FROM snapshots")}
         for ancestor in out.stdout.split():
             if ancestor in have:
-                return self.get_snapshot(ancestor)
+                return self.get_snapshot(ancestor, as_of=as_of)
         return None
 
     # ---- file index ----

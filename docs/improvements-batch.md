@@ -6,8 +6,9 @@ Five fixes from the "errors & improvements" review, each with regression tests.
 
 `tbs select main` / `tbs run` (default `HEAD`) now diffs the base commit
 against the **working tree** — no commit needed. `source_at()` reads the new
-code from disk for WORKTREE refs; committed ranges unchanged.
-Caveat: untracked files are invisible to `git diff <base>` (documented).
+code from disk for WORKTREE refs; committed ranges unchanged. Non-ignored
+untracked files are added explicitly with `git ls-files --others --exclude-standard`;
+ignored untracked files remain invisible.
 
 ## 2. Static index caching
 

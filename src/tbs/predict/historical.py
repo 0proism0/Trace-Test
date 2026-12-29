@@ -32,7 +32,7 @@ def reconstructed_audit(
     commit history, so snapshot and static-index lookup continue to work.
     """
     resolved_base = _git(repo, "rev-parse", "--verify", base)
-    if not worktree_patch:
+    if worktree_patch is None:
         yield repo, get_diff(repo, resolved_base, head)
         return
 
@@ -40,15 +40,16 @@ def reconstructed_audit(
         worktree = Path(tmp) / "repo"
         _git(repo, "worktree", "add", "--detach", str(worktree), resolved_base)
         try:
-            patch_text = worktree_patch.rstrip() + "\n"
-            _git(
-                str(worktree),
-                "apply",
-                "--index",
-                "--whitespace=nowarn",
-                "-",
-                input_text=patch_text,
-            )
+            if worktree_patch:
+                patch_text = worktree_patch.rstrip() + "\n"
+                _git(
+                    str(worktree),
+                    "apply",
+                    "--index",
+                    "--whitespace=nowarn",
+                    "-",
+                    input_text=patch_text,
+                )
             yield str(worktree), get_diff(str(worktree), resolved_base, "WORKTREE")
         finally:
             _git(repo, "worktree", "remove", "--force", str(worktree))

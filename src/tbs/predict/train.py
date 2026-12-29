@@ -88,8 +88,8 @@ def walk_forward_eval(
             raw_cal = [model.predict_proba(X[i]) for i in cal_idx]
             model.calibration = platt_fit(raw_cal, cal_labels)
         else:
-            # platt_fit returns identity for one-class input. That is not a
-            # fitted calibration and must not be reported as one.
+            # A one-class or absent calibration split produces raw scores and
+            # must be reported as uncalibrated.
             n_uncalibrated_folds += 1
         for i in cut_test:
             eval_scores.append(model.predict_proba(X[i]))

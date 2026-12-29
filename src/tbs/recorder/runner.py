@@ -87,6 +87,27 @@ class TraceRecord:
         )
 
 
+@dataclass
+class RecordedRun:
+    """One completed pytest execution and its reconciled trace record."""
+
+    record: TraceRecord
+    returncode: int
+
+
+class PytestRunError(RuntimeError):
+    """Pytest did not complete a recordable run; preserve its process status."""
+
+    def __init__(self, returncode: int, stdout: str, stderr: str):
+        self.returncode = returncode
+        self.stdout = stdout
+        self.stderr = stderr
+        super().__init__(
+            f"pytest exited with code {returncode} (collection/usage "
+            f"error); recording rejected. stderr: {stderr[-500:]}"
+        )
+
+
 _ENV_PROBE = r"""
 import importlib.metadata
 import json
@@ -306,11 +327,23 @@ def run_and_record(
     python: str | None = None,
     expected_test_ids: Iterable[str] | None = None,
 ) -> TraceRecord:
-    """Run tests under per-test coverage and reconcile an explicit test universe.
+    """Run tests under per-test coverage and return the reconciled record."""
+    return run_and_record_result(repo, pytest_args, python, expected_test_ids).record
+
+
+def run_and_record_result(
+    repo: str,
+    pytest_args: list[str] | None = None,
+    python: str | None = None,
+    expected_test_ids: Iterable[str] | None = None,
+    echo: bool = False,
+) -> RecordedRun:
+    """Run once, preserve pytest's status, and reconcile an explicit universe.
 
     Full recording and auditing leave ``expected_test_ids`` unset, which always
-    means the complete collection. Delta and shard callers must pass their
-    selected IDs explicitly; pytest argument shapes are never used to infer scope.
+    means the complete collection. Delta, shard, and selected-run callers must
+    pass their selected IDs explicitly; pytest argument shapes are never used
+    to infer scope. ``echo`` forwards captured output for execution-facing CLIs.
     """
     repo = str(Path(repo).resolve())
     # 唯一 run 目录（评审 Phase 0）：每次录制独立 run_id，xdist worker
@@ -345,11 +378,13 @@ def run_and_record(
     duration_ms = int((time.monotonic() - start) * 1000)
     # 评审：pytest 返回码必须检查。0=全过，1=有测试失败（合法）；
     # 2/3/4=收集错误/用法错误/中断——此时产出的是不完整数据，拒绝。
+    stdout = proc.stdout or ""
+    stderr = proc.stderr or ""
+    if echo:
+        sys.stdout.write(stdout)
+        sys.stderr.write(stderr)
     if proc.returncode not in (0, 1):
-        raise RuntimeError(
-            f"pytest exited with code {proc.returncode} (collection/usage "
-            f"error); recording rejected. stderr: {proc.stderr[-500:]}"
-        )
+        raise PytestRunError(proc.returncode, stdout, stderr)
 
     tests = _load_report(report_file)
 
@@ -383,4 +418,4 @@ def run_and_record(
         tests=tests,
         run_id=run_id,
     )
-    return record
+    return RecordedRun(record=record, returncode=proc.returncode)

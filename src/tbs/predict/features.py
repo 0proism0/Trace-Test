@@ -90,11 +90,8 @@ class FeatureExtractor:
         self.repo = repo
         self.diff = diff
         self.df = diff_features(repo, diff)
-        self.snapshot = store.nearest_snapshot(repo, diff.base)
+        self.snapshot = store.nearest_snapshot(repo, diff.base, as_of=as_of)
 
-        # Reject snapshots recorded after the prediction cutoff.
-        if as_of is not None and self.snapshot is not None and self.snapshot.recorded_at >= as_of:
-            self.snapshot = None
         # per-test history aggregates — 严格时间截断
         self.fail_counts: dict[str, tuple[int, int]] = {}
         time_filter = "WHERE recorded_at < ?" if as_of is not None else ""
@@ -255,9 +252,8 @@ def build_dataset(
         if not outcomes:
             continue
         flaky = extractor.flaky
-        for tid in extractor.all_test_ids():
-            if tid not in outcomes:
-                continue
+        # Audited tests can be new worktree files absent from the base snapshot.
+        for tid in sorted(outcomes):
             if outcomes[tid] == "skipped":
                 continue  # 评审 #4：skipped 不是负样本，直接排除
             if tid in flaky and exclude_flaky_labels:

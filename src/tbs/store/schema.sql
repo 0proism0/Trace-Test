@@ -4,7 +4,8 @@ CREATE TABLE IF NOT EXISTS snapshots (
     env_fingerprint TEXT NOT NULL,
     recorded_at     REAL NOT NULL,
     duration_ms     INTEGER NOT NULL,
-    record_json     BLOB                -- 压缩记录；流式摄入时为 NULL（从 blob 重建）
+    record_json     BLOB,               -- 压缩记录；流式摄入时为 NULL（从 blob 重建）
+    manifest_id     TEXT                -- 热视图对应的不可变代际；legacy 行为 NULL
 );
 
 -- file-level inverted index: one row per (commit, file) with a compressed
@@ -159,7 +160,8 @@ CREATE TABLE IF NOT EXISTS publication_generations (
     commit_hash   TEXT NOT NULL,
     status        TEXT NOT NULL,   -- pending | publishing | published | failed
     created_at    REAL NOT NULL,
-    published_at  REAL
+    published_at  REAL,
+    recorded_at   REAL                -- 原始录制时间；as_of 读者截点
 );
 CREATE TABLE IF NOT EXISTS current_generation (
     project_id    TEXT PRIMARY KEY,

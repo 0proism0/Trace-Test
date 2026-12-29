@@ -15,7 +15,9 @@ def begin_generation(store, project_id: str, commit: str) -> str:
     gid = f"g-{uuid.uuid4().hex[:12]}"
     with store.con:
         store.con.execute(
-            "INSERT INTO publication_generations VALUES (?, ?, ?, 'pending', ?, NULL)",
+            "INSERT INTO publication_generations "
+            "(generation_id, project_id, commit_hash, status, created_at, published_at) "
+            "VALUES (?, ?, ?, 'pending', ?, NULL)",
             (gid, project_id, commit, time.time()),
         )
     return gid
@@ -31,44 +33,49 @@ def publish_generation(store, generation_id: str, *, complete: bool = True) -> N
     never moves the pointer back to an older generation.
     """
     with store.con:
-        row = store.con.execute(
-            "SELECT project_id, status, created_at FROM publication_generations "
-            "WHERE generation_id = ?",
-            (generation_id,),
-        ).fetchone()
-        if row is None:
-            raise ValueError(f"unknown generation {generation_id}")
-        project_id, status, created_at = row
-        if status == "published":
-            return
-        if status not in ("pending", "publishing"):
-            raise ValueError(
-                f"invalid generation transition {status} -> published for {generation_id}"
-            )
-        if not complete:
-            raise ValueError(f"generation {generation_id} is incomplete")
+        _publish_generation(store, generation_id, complete=complete)
 
-        current = store.con.execute(
-            "SELECT c.generation_id, g.status, g.created_at FROM current_generation AS c "
-            "LEFT JOIN publication_generations AS g "
-            "ON g.generation_id = c.generation_id WHERE c.project_id = ?",
-            (project_id,),
-        ).fetchone()
-        if current is not None and current[1] != "published":
-            raise ValueError(f"current generation {current[0]} is not published")
-        if current is not None and current[2] > created_at:
-            raise ValueError(f"generation {generation_id} is older than the current generation")
 
-        # Compare-and-swap the generation status.  The status predicate keeps
-        # failed/unknown transitions out even if this code is called concurrently.
-        updated = store.con.execute(
-            "UPDATE publication_generations SET status = 'published', "
-            "published_at = ? WHERE generation_id = ? "
-            "AND status IN ('pending', 'publishing')",
-            (time.time(), generation_id),
-        )
-        if updated.rowcount != 1:
-            raise ValueError(f"generation {generation_id} changed during publication")
+def _publish_generation(
+    store, generation_id: str, *, complete: bool = True, allow_older: bool = False
+) -> None:
+    """Transition a generation without opening or committing a transaction."""
+    row = store.con.execute(
+        "SELECT project_id, status, created_at FROM publication_generations "
+        "WHERE generation_id = ?",
+        (generation_id,),
+    ).fetchone()
+    if row is None:
+        raise ValueError(f"unknown generation {generation_id}")
+    project_id, status, created_at = row
+    if status == "published":
+        return
+    if status not in ("pending", "publishing"):
+        raise ValueError(f"invalid generation transition {status} -> published for {generation_id}")
+    if not complete:
+        raise ValueError(f"generation {generation_id} is incomplete")
+
+    current = store.con.execute(
+        "SELECT c.generation_id, g.status, g.created_at FROM current_generation AS c "
+        "LEFT JOIN publication_generations AS g "
+        "ON g.generation_id = c.generation_id WHERE c.project_id = ?",
+        (project_id,),
+    ).fetchone()
+    if current is not None and current[1] != "published":
+        raise ValueError(f"current generation {current[0]} is not published")
+    older = current is not None and current[2] > created_at
+    if older and not allow_older:
+        raise ValueError(f"generation {generation_id} is older than the current generation")
+
+    updated = store.con.execute(
+        "UPDATE publication_generations SET status = 'published', "
+        "published_at = ? WHERE generation_id = ? "
+        "AND status IN ('pending', 'publishing')",
+        (time.time(), generation_id),
+    )
+    if updated.rowcount != 1:
+        raise ValueError(f"generation {generation_id} changed during publication")
+    if not older:
         store.con.execute(
             "INSERT INTO current_generation (project_id, generation_id) VALUES (?, ?) "
             "ON CONFLICT(project_id) DO UPDATE SET generation_id = excluded.generation_id",

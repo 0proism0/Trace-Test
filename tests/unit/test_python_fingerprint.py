@@ -126,17 +126,28 @@ def test_select_and_run_thread_target_python(tmp_path, monkeypatch, command):
         seen.update(kwargs)
         return selection
 
-    def fake_run(cmd, **kwargs):
-        calls.append(cmd)
-        return subprocess.CompletedProcess(cmd, 0)
-
     monkeypatch.setattr(cli, "run_select", fake_select)
-    monkeypatch.setattr(cli.subprocess, "run", fake_run)
+    if command == "run":
+        monkeypatch.setattr(
+            cli,
+            "run_and_record_result",
+            lambda *args, **kwargs: (
+                calls.append((args, kwargs))
+                or SimpleNamespace(record=SimpleNamespace(), returncode=0)
+            ),
+        )
+        monkeypatch.setattr(cli, "_persist_run_evidence", lambda *args: None)
+    else:
+        monkeypatch.setattr(
+            cli.subprocess,
+            "run",
+            lambda cmd, **kwargs: calls.append(cmd) or subprocess.CompletedProcess(cmd, 0),
+        )
 
     assert cli.main([command, "--repo", str(tmp_path), "--python", target]) == 0
     assert seen["python"] == target
     if command == "run":
-        assert calls[0][0] == target
+        assert calls[0][1]["python"] == target
 
 
 def test_disabled_run_uses_target_python(tmp_path, monkeypatch):

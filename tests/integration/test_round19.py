@@ -7,6 +7,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+import zlib
 from pathlib import Path
 
 import pytest
@@ -207,7 +208,9 @@ def test_raw_subset_stream_retry_of_union_generation_exactly_once(tmp_path):
     store = SQLiteTraceStore(tmp_path / "t.db")
     store.ingest_stream("c1", "fp", "run-1", iter([("t1", _entry(symbols=("f",)))]))
     raw_second = [("t1", _entry(lines=(2,), symbols=("g",), deps=("d2",)))]
+    original_second = copy.deepcopy(raw_second)
     store.ingest_stream("c1", "fp", "run-2", iter(raw_second))
+    assert raw_second == original_second
     assert store.get_snapshot("c1").tests["t1"].symbols["a.py"] == ["f", "g"]
     before = _counts(store)
 
@@ -235,10 +238,15 @@ def test_stream_retry_conflicts_rejected_before_any_write(tmp_path, case):
     elif case == "environment":
         env = "other-fp"
     elif case == "schema":
+        raw = store.con.execute(
+            "SELECT record_json FROM snapshot_versions WHERE run_id = 'run-1'"
+        ).fetchone()[0]
+        stored = TraceRecord.from_json(zlib.decompress(raw).decode())
+        stored.schema_version = SCHEMA_VERSION + 1
         with store.con:
             store.con.execute(
-                "UPDATE manifests SET schema_version = ? WHERE manifest_id = 'm-c1-run-1'",
-                (SCHEMA_VERSION + 1,),
+                "UPDATE snapshot_versions SET record_json = ? WHERE run_id = 'run-1'",
+                (sqlite3.Binary(zlib.compress(stored.to_json().encode())),),
             )
     elif case == "universe":
         retry.pop()
@@ -416,6 +424,12 @@ def test_populated_intermediate_delta_migration_preserves_manifest_ids(tmp_path)
             recorded_at REAL NOT NULL, duration_ms INTEGER NOT NULL,
             record_json BLOB
         );
+        CREATE TABLE manifests (
+            manifest_id TEXT PRIMARY KEY,
+            commit_hash TEXT NOT NULL
+        );
+        CREATE UNIQUE INDEX misleading_manifest_index ON trace_delta(manifest_id);
+        INSERT INTO manifests VALUES ('generation-42', 'old-commit');
         INSERT INTO trace_delta VALUES ('old-commit', 't1', 'hash-1', 'generation-42');
         INSERT INTO trace_delta VALUES ('old-commit', 't2', 'hash-2', NULL);
     """)
@@ -426,7 +440,7 @@ def test_populated_intermediate_delta_migration_preserves_manifest_ids(tmp_path)
         "SELECT manifest_id, commit_hash, test_id, blob_hash FROM trace_delta ORDER BY test_id"
     ).fetchall() == [
         ("generation-42", "old-commit", "t1", "hash-1"),
-        ("old-commit", "old-commit", "t2", "hash-2"),
+        ("generation-42", "old-commit", "t2", "hash-2"),
     ]
     pk = {row[1]: row[5] for row in store.con.execute("PRAGMA table_info(trace_delta)") if row[5]}
     assert pk == {"manifest_id": 1, "test_id": 2}
@@ -455,4 +469,213 @@ def test_swapped_ownership_is_valid_for_a_new_run_but_not_same_run_retry(tmp_pat
         assert snapshot.tests[tid].symbols == {"a.py": ["f", "g"]}
         assert snapshot.tests[tid].file_deps == ["d1", "d2"]
     assert store.con.execute("SELECT COUNT(*) FROM trace_runs").fetchone()[0] == 4
+    store.close()
+
+
+def test_put_snapshot_rejects_forged_cross_run_retry_after_union(tmp_path):
+    store = SQLiteTraceStore(tmp_path / "t.db")
+    first = _record({"t1": _entry(lines=(1,), symbols=("f",), deps=("d1",))}, "run-1")
+    second = _record({"t1": _entry(lines=(2,), symbols=("g",), deps=("d2",))}, "run-2")
+    store.put_snapshot(first)
+    store.put_snapshot(second)
+
+    # This is the merged run-2 view, forged under run-1's identity. It is a
+    # subset of the published union but not run-1's immutable raw execution.
+    forged = copy.deepcopy(first)
+    forged.tests["t1"].coverage["a.py"] = [1, 2]
+    forged.tests["t1"].symbols["a.py"] = ["f", "g"]
+    forged.tests["t1"].file_deps = ["d1", "d2"]
+    before_counts = _counts(store)
+    before_publication = _publication_state(store)
+    with pytest.raises(ValueError, match="conflict"):
+        store.put_snapshot(forged)
+    assert _counts(store) == before_counts
+    assert _publication_state(store) == before_publication
+    store.close()
+
+
+def test_stream_rejects_forged_cross_run_retry_after_union(tmp_path):
+    store = SQLiteTraceStore(tmp_path / "t.db")
+    first = [("t1", _entry(lines=(1,), symbols=("f",), deps=("d1",)))]
+    second = [("t1", _entry(lines=(2,), symbols=("g",), deps=("d2",)))]
+    store.ingest_stream("c1", "fp", "run-1", iter(first))
+    store.ingest_stream("c1", "fp", "run-2", iter(second))
+    forged = [("t1", _entry(lines=(1, 2), symbols=("f", "g"), deps=("d1", "d2")))]
+    before_counts = _counts(store)
+    before_publication = _publication_state(store)
+
+    with pytest.raises(ValueError, match="conflict"):
+        store.ingest_stream("c1", "fp", "run-1", iter(forged))
+    assert _counts(store) == before_counts
+    assert _publication_state(store) == before_publication
+    store.close()
+
+
+@pytest.mark.parametrize("api", ["put", "stream"])
+def test_pending_to_publication_conflict_uses_raw_run_and_rolls_back(tmp_path, api):
+    store = SQLiteTraceStore(tmp_path / "t.db")
+    old = _record({"t1": _entry(lines=(1,), symbols=("f",), deps=("d1",))}, "old-run")
+    pending = _record({"t1": _entry(lines=(2,), symbols=("g",), deps=("d2",))}, "new-run")
+    raw_pending = copy.deepcopy(pending)
+    store.put_snapshot(old)
+    if api == "put":
+        store.put_snapshot(pending, publish=False)
+    else:
+        store.ingest_stream(
+            "c1", "fp", "new-run", iter([("t1", _entry(lines=(2,), symbols=("g",), deps=("d2",)))])
+        )
+    assert store.con.execute("SELECT COUNT(*) FROM snapshot_versions").fetchone()[0] == 2
+    forged = copy.deepcopy(raw_pending)
+    forged.tests["t1"].coverage["a.py"] = [1, 2]
+    forged.tests["t1"].symbols["a.py"] = ["f", "g"]
+    forged.tests["t1"].file_deps = ["d1", "d2"]
+    before_counts = _counts(store)
+    before_publication = _publication_state(store)
+
+    with pytest.raises(ValueError, match="conflict"):
+        if api == "put":
+            store.put_snapshot(forged)
+        else:
+            entry = forged.tests["t1"]
+            store.ingest_stream(
+                "c1",
+                "fp",
+                "new-run",
+                iter(
+                    [
+                        (
+                            "t1",
+                            {
+                                "coverage": entry.coverage,
+                                "symbols": entry.symbols,
+                                "file_deps": entry.file_deps,
+                            },
+                        )
+                    ]
+                ),
+            )
+    assert _counts(store) == before_counts
+    assert _publication_state(store) == before_publication
+
+    if api == "put":
+        store.put_snapshot(raw_pending)
+    else:
+        store.ingest_stream(
+            "c1", "fp", "new-run", iter([("t1", _entry(lines=(2,), symbols=("g",), deps=("d2",)))])
+        )
+    assert store.con.execute("SELECT COUNT(*) FROM snapshot_versions").fetchone()[0] == 2
+    assert store.con.execute("SELECT runs FROM test_stability").fetchone()[0] == 2
+    store.close()
+
+
+def test_empty_put_run_id_has_deterministic_shared_identity(tmp_path):
+    record = _record({"t1": _entry()}, run_id="")
+    record.recorded_at = 123.0
+    store = SQLiteTraceStore(tmp_path / "t.db")
+    store.put_snapshot(record)
+    first_counts = _counts(store)
+    store.put_snapshot(copy.deepcopy(record))
+
+    assert _counts(store) == first_counts
+    assert store.con.execute("SELECT manifest_id FROM manifests").fetchall() == [("m-c1-c1:123.0",)]
+    assert store.con.execute("SELECT run_id FROM snapshot_versions").fetchall() == [("c1:123.0",)]
+    assert store.con.execute("SELECT execution_id FROM outcomes").fetchall() == [("c1:123.0:t1",)]
+    store.close()
+
+
+def test_stream_rejects_empty_run_id_before_consuming_records(tmp_path):
+    store = SQLiteTraceStore(tmp_path / "t.db")
+    consumed = False
+
+    def records():
+        nonlocal consumed
+        consumed = True
+        yield "t1", _entry()
+
+    with pytest.raises(ValueError, match="non-empty run_id"):
+        store.ingest_stream("c1", "fp", "", records())
+    assert not consumed
+    assert _counts(store) == {table: 0 for table in _counts(store)}
+    store.close()
+
+
+def test_unpublished_stream_persists_raw_version_once(tmp_path):
+    store = SQLiteTraceStore(tmp_path / "t.db")
+    records = [("t1", _entry(lines=(2,), symbols=("g",), deps=("d2",)))]
+    store.ingest_stream("c1", "fp", "run-1", iter(records), publish=False)
+    row = store.con.execute("SELECT run_id, record_json FROM snapshot_versions").fetchone()
+    assert row[0] == "run-1"
+    raw = TraceRecord.from_json(zlib.decompress(row[1]).decode())
+    assert raw.tests["t1"].coverage == {"a.py": [2]}
+    assert raw.tests["t1"].symbols == {"a.py": ["g"]}
+    assert store.con.execute("SELECT COUNT(*) FROM snapshots").fetchone()[0] == 0
+    before = _counts(store)
+    store.ingest_stream("c1", "fp", "run-1", iter(copy.deepcopy(records)), publish=False)
+    assert _counts(store) == before
+    store.close()
+
+
+@pytest.mark.parametrize("with_manifest_column", [False, True])
+def test_delta_migration_missing_id_without_manifest_fails_explicitly(
+    tmp_path, with_manifest_column
+):
+    path = tmp_path / "old.db"
+    con = sqlite3.connect(path)
+    manifest_column = "manifest_id TEXT," if with_manifest_column else ""
+    con.executescript(f"""
+        CREATE TABLE trace_delta (
+            commit_hash TEXT NOT NULL,
+            test_id TEXT NOT NULL,
+            blob_hash TEXT NOT NULL,
+            {manifest_column}
+            PRIMARY KEY (commit_hash, test_id)
+        );
+        CREATE TABLE snapshots (
+            commit_hash TEXT PRIMARY KEY, env_fingerprint TEXT NOT NULL,
+            recorded_at REAL NOT NULL, duration_ms INTEGER NOT NULL,
+            record_json BLOB
+        );
+    """)
+    if with_manifest_column:
+        con.execute("INSERT INTO trace_delta VALUES ('old-commit', 't1', 'hash', NULL)")
+    else:
+        con.execute("INSERT INTO trace_delta VALUES ('old-commit', 't1', 'hash')")
+    con.commit()
+    con.close()
+
+    with pytest.raises(ValueError, match="missing manifest_id.*0 candidate manifests"):
+        SQLiteTraceStore(path)
+    con = sqlite3.connect(path)
+    assert con.execute("SELECT commit_hash FROM trace_delta").fetchall() == [("old-commit",)]
+    con.close()
+
+
+def test_legacy_delta_uses_single_same_commit_manifest(tmp_path):
+    path = tmp_path / "old.db"
+    con = sqlite3.connect(path)
+    con.executescript("""
+        CREATE TABLE trace_delta (
+            commit_hash TEXT NOT NULL,
+            test_id TEXT NOT NULL,
+            blob_hash TEXT NOT NULL,
+            PRIMARY KEY (commit_hash, test_id)
+        );
+        CREATE TABLE snapshots (
+            commit_hash TEXT PRIMARY KEY, env_fingerprint TEXT NOT NULL,
+            recorded_at REAL NOT NULL, duration_ms INTEGER NOT NULL,
+            record_json BLOB
+        );
+        CREATE TABLE manifests (
+            manifest_id TEXT PRIMARY KEY,
+            commit_hash TEXT NOT NULL
+        );
+        INSERT INTO manifests VALUES ('generation-7', 'old-commit');
+        INSERT INTO trace_delta VALUES ('old-commit', 't1', 'hash-1');
+    """)
+    con.close()
+
+    store = SQLiteTraceStore(path)
+    assert store.con.execute(
+        "SELECT manifest_id, commit_hash, test_id, blob_hash FROM trace_delta"
+    ).fetchall() == [("generation-7", "old-commit", "t1", "hash-1")]
     store.close()

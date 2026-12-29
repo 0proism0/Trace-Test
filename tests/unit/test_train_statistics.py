@@ -4,6 +4,7 @@ import json
 
 import tbs.predict.train as train_module
 from tbs.predict.features import FEATURE_NAMES
+from tbs.predict.model import platt_fit
 from tbs.predict.train import train, walk_forward_eval
 
 
@@ -22,6 +23,12 @@ def _synthetic_dataset(
             y.append(label)
             meta.append((f"audit-{group}", f"test-{row}"))
     return X, y, meta
+
+
+def test_single_class_platt_calibration_is_undefined():
+    assert platt_fit([], []) is None
+    assert platt_fit([0.2, 0.8], [0, 0]) is None
+    assert platt_fit([0.2, 0.8], [1, 1]) is None
 
 
 def test_zero_positive_recall_is_na_and_raw_folds_are_counted(monkeypatch, tmp_path):

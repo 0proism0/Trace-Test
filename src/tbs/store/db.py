@@ -50,7 +50,7 @@ class TraceStore(ABC):
     def put_snapshot(self, record: TraceRecord) -> None: ...
 
     @abstractmethod
-    def get_snapshot(self, commit: str) -> TraceRecord | None: ...
+    def get_snapshot(self, commit: str, as_of: float | None = None) -> TraceRecord | None: ...
 
     @abstractmethod
     def nearest_snapshot(
@@ -79,6 +79,12 @@ class SQLiteTraceStore(TraceStore):
     def _migrate(self) -> None:
         """Add columns introduced after v1 to pre-existing databases."""
         with self.con:
+            scols = {r[1] for r in self.con.execute("PRAGMA table_info(snapshots)")}
+            if "manifest_id" not in scols:
+                self.con.execute("ALTER TABLE snapshots ADD COLUMN manifest_id TEXT")
+            gcols = {r[1] for r in self.con.execute("PRAGMA table_info(publication_generations)")}
+            if "recorded_at" not in gcols:
+                self.con.execute("ALTER TABLE publication_generations ADD COLUMN recorded_at REAL")
             pcols = {r[1] for r in self.con.execute("PRAGMA table_info(pending_snapshots)")}
             if "manifest_json" not in pcols:
                 self.con.execute("ALTER TABLE pending_snapshots ADD COLUMN manifest_json TEXT")
@@ -96,31 +102,57 @@ class SQLiteTraceStore(TraceStore):
             dcols = {r[1] for r in self.con.execute("PRAGMA table_info(trace_delta)")}
             # 评审：必须检查真实主键，不能只查列是否存在——中间态数据库
             # 已有 manifest_id 列但旧主键仍在，需要同样重建。
-            pk_cols: list[str] = []
-            for idx in self.con.execute("PRAGMA index_list(trace_delta)"):
-                for col in self.con.execute(f"PRAGMA index_info({idx[1]})"):
-                    pk_cols.append(col[2])
+            pk_cols = [r[1] for r in self.con.execute("PRAGMA table_info(trace_delta)") if r[5]]
             if "manifest_id" not in pk_cols:
-                # 评审：只追加列不够——旧主键按 commit 塌缩代际且位置插入
-                # 会写错列。重建为新主键表并显式列名拷贝。
-                backfill = (
-                    "COALESCE(manifest_id, commit_hash)"
-                    if "manifest_id" in dcols
-                    else "commit_hash"
-                )
-                self.con.executescript(f"""
+                # Resolve legacy rows before changing any DDL. A commit hash is not
+                # a generation identity, so only an unambiguous manifest may supply
+                # a missing ID.
+                id_expr = "manifest_id, " if "manifest_id" in dcols else ""
+                old_rows = self.con.execute(
+                    f"SELECT {id_expr}commit_hash, test_id, blob_hash FROM trace_delta"
+                ).fetchall()
+                migrated_rows: list[tuple[str, str, str, str]] = []
+                for old_row in old_rows:
+                    if "manifest_id" in dcols:
+                        legacy_mid, commit, test_id, blob_hash = old_row
+                    else:
+                        legacy_mid = None
+                        commit, test_id, blob_hash = old_row
+                    if legacy_mid:
+                        mid = legacy_mid
+                    else:
+                        candidates = [
+                            r[0]
+                            for r in self.con.execute(
+                                "SELECT DISTINCT manifest_id FROM manifests WHERE commit_hash = ?",
+                                (commit,),
+                            )
+                        ]
+                        if len(candidates) != 1:
+                            raise ValueError(
+                                "cannot migrate trace_delta row with missing manifest_id: "
+                                f"commit {commit!r}, test {test_id!r} has "
+                                f"{len(candidates)} candidate manifests"
+                            )
+                        mid = candidates[0]
+                    migrated_rows.append((mid, commit, test_id, blob_hash))
+
+                self.con.execute("""
                     CREATE TABLE trace_delta_new (
                         manifest_id TEXT NOT NULL,
                         commit_hash TEXT NOT NULL,
                         test_id TEXT NOT NULL,
                         blob_hash TEXT NOT NULL,
                         PRIMARY KEY (manifest_id, test_id)
-                    );
-                    INSERT INTO trace_delta_new (manifest_id, commit_hash, test_id, blob_hash)
-                        SELECT {backfill}, commit_hash, test_id, blob_hash FROM trace_delta;
-                    DROP TABLE trace_delta;
-                    ALTER TABLE trace_delta_new RENAME TO trace_delta;
+                    )
                 """)
+                self.con.executemany(
+                    "INSERT INTO trace_delta_new "
+                    "(manifest_id, commit_hash, test_id, blob_hash) VALUES (?, ?, ?, ?)",
+                    migrated_rows,
+                )
+                self.con.execute("DROP TABLE trace_delta")
+                self.con.execute("ALTER TABLE trace_delta_new RENAME TO trace_delta")
             mcols = {r[1] for r in self.con.execute("PRAGMA table_info(manifests)")}
             if "parent_commit" not in mcols:
                 self.con.execute("ALTER TABLE manifests ADD COLUMN parent_commit TEXT")
@@ -193,32 +225,15 @@ class SQLiteTraceStore(TraceStore):
         """
         if not complete:
             raise ValueError("incomplete recording run: snapshot rejected")
-        mid = f"m-{record.commit[:8]}-{record.run_id or time.time_ns()}"
+        mid = _manifest_id(record)
         with self.con:
-            self._conflict_check(record.tests, record.env_fingerprint, record.schema_version, mid)
+            publication_only = executed == set() and not artifact
+            self._conflict_check(record, mid, use_raw=not publication_only)
+            if self._manifest_published(mid):
+                return
             fresh = set(record.tests) if executed is None else executed
+            self._store_snapshot_version(record, artifact=artifact)
             existing = self.get_snapshot(record.commit) if publish and merge_existing else None
-            if artifact and record.run_id:
-                dup = self.con.execute(
-                    "SELECT 1 FROM snapshot_versions WHERE run_id = ? LIMIT 1",
-                    (record.run_id,),
-                ).fetchone()
-                if dup:
-                    artifact = False
-            if artifact:
-                self.con.execute(
-                    "INSERT INTO snapshot_versions (commit_hash, env_fingerprint, "
-                    "recorded_at, duration_ms, record_json, run_id) "
-                    "VALUES (?, ?, ?, ?, ?, ?)",
-                    (
-                        record.commit,
-                        record.env_fingerprint,
-                        record.recorded_at,
-                        record.duration_ms_total,
-                        sqlite3.Binary(zlib.compress(record.to_json().encode())),
-                        record.run_id,
-                    ),
-                )
 
             # Stability must see this run's raw symbol sets, before union.
             self._update_stability(record, only=fresh)
@@ -230,19 +245,63 @@ class SQLiteTraceStore(TraceStore):
                 return
             self._write_publication(record, mid, streaming=False)
 
-    def _conflict_check(
-        self,
-        record_tests: dict[str, TestTrace],
-        env_fp: str,
-        schema_version: int,
-        mid: str,
-    ) -> None:
-        """Reject incompatible retries using this generation's immutable blobs.
+    def _store_snapshot_version(self, record: TraceRecord, artifact: bool = True) -> None:
+        """Persist the raw run once, before any publication union mutates it."""
+        if not artifact:
+            return
+        run_key = _run_key(record)
+        duplicate = self.con.execute(
+            "SELECT 1 FROM snapshot_versions WHERE run_id = ? LIMIT 1", (run_key,)
+        ).fetchone()
+        if duplicate:
+            return
+        self.con.execute(
+            "INSERT INTO snapshot_versions (commit_hash, env_fingerprint, "
+            "recorded_at, duration_ms, record_json, run_id) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                record.commit,
+                record.env_fingerprint,
+                record.recorded_at,
+                record.duration_ms_total,
+                sqlite3.Binary(zlib.compress(record.to_json().encode())),
+                run_key,
+            ),
+        )
 
-        The published generation may be a union of several raw runs.  Therefore
-        an identical retry or a per-file/per-test raw subset is valid, while
-        changed content, ownership, environment, schema, or universe is not.
-        """
+    def _manifest_published(self, mid: str) -> bool:
+        return (
+            self.con.execute(
+                "SELECT 1 FROM manifests WHERE manifest_id = ? AND status = 'published'",
+                (mid,),
+            ).fetchone()
+            is not None
+        )
+
+    def _conflict_check(self, record: TraceRecord, mid: str, use_raw: bool = True) -> None:
+        """Require same-run retries to reproduce their immutable raw evidence."""
+        raw_row = (
+            self.con.execute(
+                "SELECT record_json FROM snapshot_versions WHERE run_id = ? ORDER BY id LIMIT 1",
+                (_run_key(record),),
+            ).fetchone()
+            if use_raw
+            else None
+        )
+        if raw_row is not None:
+            stored_record = TraceRecord.from_json(zlib.decompress(raw_row[0]).decode())
+            self._assert_exact_retry(record, stored_record.tests, mid)
+            if stored_record.commit != record.commit:
+                raise ValueError(f"retry with conflicting commit for manifest {mid}")
+            if stored_record.env_fingerprint != record.env_fingerprint:
+                raise ValueError(f"retry with conflicting environment for manifest {mid}")
+            if stored_record.schema_version != record.schema_version:
+                raise ValueError(f"retry with conflicting schema version for manifest {mid}")
+            return
+
+        # Shard publication has already validated and recorded each raw shard.
+        # Other databases written with artifact=False likewise have no raw
+        # version. Exact generation equality remains safe; never accept subsets.
         row = self.con.execute(
             "SELECT test_universe_hash, environment_hash, schema_version "
             "FROM manifests WHERE manifest_id = ?",
@@ -251,37 +310,66 @@ class SQLiteTraceStore(TraceStore):
         if row is None:
             return
         universe_hash, env, stored_schema = row
-        incoming_universe = hashlib.sha256(json.dumps(sorted(record_tests)).encode()).hexdigest()
+        incoming_universe = hashlib.sha256(json.dumps(sorted(record.tests)).encode()).hexdigest()
         if universe_hash != incoming_universe:
             raise ValueError(f"retry with conflicting universe for manifest {mid}")
-        if env != env_fp:
+        if env != record.env_fingerprint:
             raise ValueError(f"retry with conflicting environment for manifest {mid}")
-        if stored_schema != schema_version:
+        if stored_schema != record.schema_version:
             raise ValueError(f"retry with conflicting schema version for manifest {mid}")
-
         stored_rows = dict(
             self.con.execute(
                 "SELECT test_id, blob_hash FROM manifest_entries WHERE manifest_id = ?",
                 (mid,),
             ).fetchall()
         )
-        if set(stored_rows) != set(record_tests):
+        if set(stored_rows) != set(record.tests):
             raise ValueError(f"corrupt manifest entries for generation {mid}")
-        for tid, trace in record_tests.items():
-            stored = self._read_trace_blob(stored_rows[tid], f"generation {mid}, test {tid}")
-            _assert_raw_subset(trace, stored, tid, mid)
+        stored_tests: dict[str, TestTrace] = {}
+        for tid, blob_hash in stored_rows.items():
+            content = self._read_trace_blob(blob_hash, f"generation {mid}, test {tid}")
+            stored_tests[tid] = TestTrace(
+                test_id=tid,
+                outcome="unknown",
+                duration_ms=0,
+                coverage=content["coverage"],
+                symbols=content["symbols"],
+                file_deps=content["file_deps"],
+            )
+        self._assert_exact_retry(record, stored_tests, mid)
+
+    @staticmethod
+    def _assert_exact_retry(
+        record: TraceRecord, stored_tests: dict[str, TestTrace], mid: str
+    ) -> None:
+        if set(record.tests) != set(stored_tests):
+            raise ValueError(f"retry with conflicting universe for manifest {mid}")
+        for tid, trace in record.tests.items():
+            if trace.test_id != tid or stored_tests[tid].test_id != tid:
+                raise ValueError(f"retry with conflicting ownership for {tid} on {mid}")
+            if _trace_blob(trace) != _trace_blob(stored_tests[tid]):
+                raise ValueError(f"retry with conflicting trace for {tid} on {mid}")
 
     def _write_publication(self, record: TraceRecord, mid: str, streaming: bool) -> None:
         """Write one complete hot view and its immutable generation, without committing."""
+        self.con.execute(
+            "INSERT OR IGNORE INTO publication_generations "
+            "(generation_id, project_id, commit_hash, status, created_at, published_at, "
+            "recorded_at) VALUES (?, 'default', ?, 'pending', ?, NULL, ?)",
+            (mid, record.commit, time.time(), record.recorded_at),
+        )
         payload = None if streaming else sqlite3.Binary(zlib.compress(record.to_json().encode()))
         self.con.execute(
-            "INSERT OR REPLACE INTO snapshots VALUES (?, ?, ?, ?, ?)",
+            "INSERT OR REPLACE INTO snapshots "
+            "(commit_hash, env_fingerprint, recorded_at, duration_ms, record_json, manifest_id) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
             (
                 record.commit,
                 record.env_fingerprint,
                 record.recorded_at,
                 record.duration_ms_total,
                 payload,
+                mid,
             ),
         )
 
@@ -338,6 +426,10 @@ class SQLiteTraceStore(TraceStore):
         if newly:
             self._write_manifest_entries(mid, record.commit)
         self._write_trace_delta(record.commit, mid, newly_published=newly)
+
+        from tbs.store.publication import _publish_generation
+
+        _publish_generation(self, mid, allow_older=True)
 
     def _store_outcomes(self, record: TraceRecord, only: set[str] | None = None) -> None:
         """Record each real execution at most once, independently of publication."""
@@ -442,20 +534,89 @@ class SQLiteTraceStore(TraceStore):
                     ),
                 )
 
-    def get_snapshot(self, commit: str) -> TraceRecord | None:
+    def _visible_generations(
+        self, commit: str | None = None, as_of: float | None = None
+    ) -> list[tuple]:
+        """Published generations at or before the current reader pointer."""
+        where = [
+            "m.project_id = 'default'",
+            "g.status = 'published'",
+            "current.status = 'published'",
+            "g.created_at <= current.created_at",
+        ]
+        params: list = []
+        if commit is not None:
+            where.append("m.commit_hash = ?")
+            params.append(commit)
+        if as_of is not None:
+            where.append("g.recorded_at < ?")
+            params.append(as_of)
+        return self.con.execute(
+            "SELECT m.manifest_id, m.commit_hash, m.environment_hash, "
+            "m.schema_version, m.test_universe_hash, g.recorded_at "
+            "FROM manifests AS m "
+            "JOIN publication_generations AS g ON g.generation_id = m.manifest_id "
+            "AND g.project_id = m.project_id "
+            "JOIN current_generation AS pointer ON pointer.project_id = m.project_id "
+            "JOIN publication_generations AS current "
+            "ON current.generation_id = pointer.generation_id "
+            "JOIN snapshots AS s ON s.commit_hash = m.commit_hash "
+            f"WHERE {' AND '.join(where)} ORDER BY g.created_at DESC, g.rowid DESC",
+            params,
+        ).fetchall()
+
+    def _snapshot_candidates(self, as_of: float | None = None) -> dict[str, str]:
+        """Visible commit/environment pairs, including pre-generation databases."""
+        candidates: dict[str, str] = {}
+        for mid, commit, env, _, _, _ in self._visible_generations(as_of=as_of):
+            candidates.setdefault(commit, env)
+        sql = "SELECT commit_hash, env_fingerprint FROM snapshots WHERE manifest_id IS NULL"
+        params: tuple = ()
+        if as_of is not None:
+            sql += " AND recorded_at < ?"
+            params = (as_of,)
+        for commit, env in self.con.execute(sql, params):
+            candidates.setdefault(commit, env)
+        return candidates
+
+    def _hot_indexes_match_visible_generation(
+        self, commit: str, as_of: float | None = None
+    ) -> bool:
         row = self.con.execute(
-            "SELECT record_json FROM snapshots WHERE commit_hash = ?", (commit,)
+            "SELECT manifest_id FROM snapshots WHERE commit_hash = ?", (commit,)
+        ).fetchone()
+        if row is None:
+            return False
+        visible = self._visible_generations(commit, as_of)
+        return row[0] == (visible[0][0] if visible else None)
+
+    def get_snapshot(self, commit: str, as_of: float | None = None) -> TraceRecord | None:
+        row = self.con.execute(
+            "SELECT record_json, manifest_id, recorded_at FROM snapshots WHERE commit_hash = ?",
+            (commit,),
         ).fetchone()
         if not row:
             return None
-        raw = row[0]
+        raw, hot_mid, hot_recorded_at = row
+        visible = self._visible_generations(commit, as_of)
+        if visible:
+            mid, _, _, _, _, generation_recorded_at = visible[0]
+            if mid == hot_mid and raw is not None:
+                return self._decode_snapshot(raw)
+            return self._reconstruct_from_blobs(
+                commit, manifest_id=mid, recorded_at=generation_recorded_at
+            )
+        if hot_mid is not None or (as_of is not None and hot_recorded_at >= as_of):
+            return None
         if raw is None:
-            # P2.1：流式存储的快照没有整份 JSON——按清单从 blob 重建，
-            # 不反序列化整份记录（协调者内存由块大小有界）
             return self._reconstruct_from_blobs(commit)
-        if isinstance(raw, bytes):  # compressed (new format)
+        return self._decode_snapshot(raw)
+
+    @staticmethod
+    def _decode_snapshot(raw) -> TraceRecord:
+        if isinstance(raw, bytes):
             return TraceRecord.from_json(zlib.decompress(raw).decode())
-        return TraceRecord.from_json(raw)  # legacy plain-text JSON
+        return TraceRecord.from_json(raw)
 
     def ingest_stream(
         self, commit: str, env_fingerprint: str, run_id: str, records, publish: bool = True
@@ -467,7 +628,8 @@ class SQLiteTraceStore(TraceStore):
         same-generation conflict checks.  Distinct runs retain raw evidence and
         publish the union of surviving old/new traces under the fresh universe.
         """
-        mid = f"m-{commit[:8]}-{run_id or time.time_ns()}"
+        if not run_id:
+            raise ValueError("ingest_stream requires a non-empty run_id")
         recorded_at = time.time()
         with self.publish_lock():
             self.con.execute("BEGIN IMMEDIATE")
@@ -487,12 +649,16 @@ class SQLiteTraceStore(TraceStore):
                         test_id=tid,
                         outcome=entry.get("outcome", "unknown"),
                         duration_ms=int(entry.get("duration_s", 0.0) * 1000),
-                        coverage=entry.get("coverage", {}),
-                        symbols=entry.get("symbols", {}),
-                        file_deps=entry.get("file_deps", []),
+                        coverage={
+                            path: list(lines) for path, lines in entry.get("coverage", {}).items()
+                        },
+                        symbols={
+                            path: list(symbols)
+                            for path, symbols in entry.get("symbols", {}).items()
+                        },
+                        file_deps=list(entry.get("file_deps", [])),
                     )
 
-                self._conflict_check(raw_tests, env_fingerprint, SCHEMA_VERSION, mid)
                 record = TraceRecord(
                     schema_version=SCHEMA_VERSION,
                     commit=commit,
@@ -502,6 +668,12 @@ class SQLiteTraceStore(TraceStore):
                     tests=raw_tests,
                     run_id=run_id,
                 )
+                mid = _manifest_id(record)
+                self._conflict_check(record, mid)
+                if self._manifest_published(mid):
+                    self.con.commit()
+                    return len(raw_tests)
+                self._store_snapshot_version(record)
                 existing = self.get_snapshot(commit) if publish else None
 
                 # Raw evidence and stability are deliberately captured before
@@ -680,15 +852,28 @@ class SQLiteTraceStore(TraceStore):
             ) from exc
         return content
 
-    def _reconstruct_from_blobs(self, commit: str) -> TraceRecord | None:
-        generation = self.con.execute(
-            "SELECT manifest_id, schema_version, test_universe_hash FROM manifests "
-            "WHERE commit_hash = ? AND status = 'published' "
-            "ORDER BY created_at DESC, rowid DESC LIMIT 1",
-            (commit,),
-        ).fetchone()
+    def _reconstruct_from_blobs(
+        self,
+        commit: str,
+        manifest_id: str | None = None,
+        recorded_at: float | None = None,
+    ) -> TraceRecord | None:
+        if manifest_id is not None:
+            generation = self.con.execute(
+                "SELECT manifest_id, schema_version, test_universe_hash, environment_hash "
+                "FROM manifests WHERE manifest_id = ? AND commit_hash = ? "
+                "AND status = 'published'",
+                (manifest_id, commit),
+            ).fetchone()
+        else:
+            generation = self.con.execute(
+                "SELECT manifest_id, schema_version, test_universe_hash, environment_hash "
+                "FROM manifests WHERE commit_hash = ? AND status = 'published' "
+                "ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                (commit,),
+            ).fetchone()
         if generation is not None:
-            mid, schema_version, universe_hash = generation
+            mid, schema_version, universe_hash, generation_env = generation
             rows = self.con.execute(
                 "SELECT test_id, blob_hash FROM manifest_entries WHERE manifest_id = ?",
                 (mid,),
@@ -701,8 +886,13 @@ class SQLiteTraceStore(TraceStore):
                     f"corrupt trace store: incomplete manifest entries for generation {mid}"
                 )
         else:
+            if manifest_id is not None:
+                raise TraceStoreCorruptionError(
+                    f"corrupt trace store: missing generation {manifest_id} for {commit}"
+                )
             # Only pre-generation databases use the mutable hot manifest.
             mid = None
+            generation_env = None
             schema_version = SCHEMA_VERSION
             rows = self.con.execute(
                 "SELECT test_id, blob_hash FROM trace_manifest WHERE commit_hash = ?",
@@ -731,8 +921,10 @@ class SQLiteTraceStore(TraceStore):
         return TraceRecord(
             schema_version=schema_version,
             commit=commit,
-            recorded_at=meta[1] if meta else 0.0,
-            env_fingerprint=meta[0] if meta else "",
+            recorded_at=recorded_at if recorded_at is not None else (meta[1] if meta else 0.0),
+            env_fingerprint=generation_env
+            if generation_env is not None
+            else (meta[0] if meta else ""),
             duration_ms_total=0,
             tests=tests,
         )
@@ -764,18 +956,10 @@ class SQLiteTraceStore(TraceStore):
             )
         except subprocess.CalledProcessError:
             return None
-        if as_of is not None:
-            have = {
-                r[0]
-                for r in self.con.execute(
-                    "SELECT commit_hash FROM snapshots WHERE recorded_at < ?", (as_of,)
-                )
-            }
-        else:
-            have = {r[0] for r in self.con.execute("SELECT commit_hash FROM snapshots")}
+        have = self._snapshot_candidates(as_of)
         for ancestor in out.stdout.split():
             if ancestor in have:
-                return self.get_snapshot(ancestor)  # parse exactly one record
+                return self.get_snapshot(ancestor, as_of=as_of)
         return None
 
     def nearest_snapshot_meta(
@@ -805,22 +989,10 @@ class SQLiteTraceStore(TraceStore):
             )
         except subprocess.CalledProcessError:
             return None
-        if as_of is not None:
-            have = {
-                r[0]
-                for r in self.con.execute(
-                    "SELECT commit_hash FROM snapshots WHERE recorded_at < ?", (as_of,)
-                )
-            }
-        else:
-            have = {r[0] for r in self.con.execute("SELECT commit_hash FROM snapshots")}
+        have = self._snapshot_candidates(as_of)
         for ancestor in out.stdout.split():
             if ancestor in have:
-                row = self.con.execute(
-                    "SELECT env_fingerprint FROM snapshots WHERE commit_hash = ?",
-                    (ancestor,),
-                ).fetchone()
-                return (ancestor, row[0]) if row else None
+                return ancestor, have[ancestor]
         return None
 
     def tests_covering_symbol(self, commit: str, path: str, symbol: str) -> set[str]:
@@ -1128,7 +1300,7 @@ class SQLiteTraceStore(TraceStore):
         as_of: 只统计 recorded_at < as_of 的结果（时间截断，防泄漏）。"""
         target = commit
         if repo is not None:
-            snap = self.nearest_snapshot(repo, commit, max_walk)
+            snap = self.nearest_snapshot(repo, commit, max_walk, as_of=as_of)
             if snap is None:
                 return set()
             target = snap.commit
@@ -1339,10 +1511,18 @@ def _union_records(old: TraceRecord, new: TraceRecord) -> TraceRecord:
     return merged
 
 
+def _run_key(record: TraceRecord) -> str:
+    """Stable identity shared by manifests, raw versions, and executions."""
+    return record.run_id or f"{record.commit}:{record.recorded_at}"
+
+
+def _manifest_id(record: TraceRecord) -> str:
+    return f"m-{record.commit[:8]}-{_run_key(record)}"
+
+
 def _execution_id(record: TraceRecord, test_id: str) -> str:
     """The same execution identity for outcomes, raw runs, and stability."""
-    run_key = record.run_id or f"{record.commit}:{record.recorded_at}"
-    return f"{run_key}:{test_id}"
+    return f"{_run_key(record)}:{test_id}"
 
 
 def _trace_blob(trace: TestTrace) -> bytes:
@@ -1357,15 +1537,3 @@ def _trace_blob(trace: TestTrace) -> bytes:
             sort_keys=True,
         ).encode()
     )
-
-
-def _assert_raw_subset(trace: TestTrace, stored: dict, test_id: str, mid: str) -> None:
-    """Allow raw-run subsets of a union, but never different per-file ownership."""
-    for path, lines in trace.coverage.items():
-        if path not in stored["coverage"] or not set(lines).issubset(stored["coverage"][path]):
-            raise ValueError(f"retry with conflicting coverage for {test_id} on {mid}")
-    for path, symbols in trace.symbols.items():
-        if path not in stored["symbols"] or not set(symbols).issubset(stored["symbols"][path]):
-            raise ValueError(f"retry with conflicting symbols for {test_id} on {mid}")
-    if not set(trace.file_deps).issubset(stored["file_deps"]):
-        raise ValueError(f"retry with conflicting dependencies for {test_id} on {mid}")

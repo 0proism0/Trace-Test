@@ -107,13 +107,14 @@ def test_worktree_includes_nonignored_untracked_tests_and_full_runs(tmp_path, mo
         ("app/mod.py", "def helper():\n    return 1\n", "def helper():\n    return 2\n"),
     ],
 )
+@pytest.mark.parametrize("lazy", [False, True])
 def test_unknown_collection_config_or_code_references_full_run(
-    tmp_path, monkeypatch, path, old, new
+    tmp_path, monkeypatch, path, old, new, lazy
 ):
     repo, base = _repo(tmp_path, {path: old, "app/other.py": "VALUE = 1\n"})
     _write(repo, {path: new})
 
-    _, selection = _select_worktree(repo, base, monkeypatch, tmp_path / "trace.db")
+    _, selection = _select_worktree(repo, base, monkeypatch, tmp_path / "trace.db", lazy=lazy)
 
     assert selection.full_run
     assert selection.tests == []
@@ -126,23 +127,115 @@ def test_unknown_collection_config_or_code_references_full_run(
         "def test_existing(:\n",
     ],
 )
-def test_test_universe_changes_and_collection_failures_full_run(tmp_path, monkeypatch, new_source):
+@pytest.mark.parametrize("lazy", [False, True])
+def test_test_universe_changes_and_collection_failures_full_run(
+    tmp_path, monkeypatch, new_source, lazy
+):
     repo, base = _repo(tmp_path, {"tests/test_existing.py": "def test_existing(): pass\n"})
     _write(repo, {"tests/test_existing.py": new_source})
 
-    _, selection = _select_worktree(repo, base, monkeypatch, tmp_path / "trace.db")
+    _, selection = _select_worktree(repo, base, monkeypatch, tmp_path / "trace.db", lazy=lazy)
 
     assert selection.full_run
     assert selection.tests == []
 
 
-def test_unparseable_code_full_runs(tmp_path, monkeypatch):
+@pytest.mark.parametrize("lazy", [False, True])
+def test_unparseable_code_full_runs(tmp_path, monkeypatch, lazy):
     repo, base = _repo(tmp_path, {"app/mod.py": "VALUE = 1\n"})
     _write(repo, {"app/mod.py": "VALUE = (\n"})
 
-    _, selection = _select_worktree(repo, base, monkeypatch, tmp_path / "trace.db")
+    _, selection = _select_worktree(repo, base, monkeypatch, tmp_path / "trace.db", lazy=lazy)
 
     assert selection.full_run
+
+
+@pytest.mark.parametrize(
+    "addition",
+    [
+        "class Boom:\n    raise RuntimeError('import-time regression')\n",
+        "@decorator\ndef decorated():\n    pass\n",
+    ],
+)
+@pytest.mark.parametrize("lazy", [False, True])
+def test_added_definitions_with_import_time_effects_full_run(tmp_path, monkeypatch, addition, lazy):
+    repo, base = _repo(
+        tmp_path,
+        {
+            "app/mod.py": "def decorator(func):\n    return func\n",
+            "tests/test_existing.py": "def test_existing(): pass\n",
+        },
+    )
+    source = (repo / "app/mod.py").read_text()
+    _write(repo, {"app/mod.py": source + "\n" + addition})
+
+    _, selection = _select_worktree(repo, base, monkeypatch, tmp_path / "trace.db", lazy=lazy)
+
+    assert selection.full_run
+    assert "added definitions" in " ".join(selection.notes)
+
+
+@pytest.mark.parametrize("lazy", [False, True])
+def test_added_definition_selects_reliable_importers(tmp_path, monkeypatch, lazy):
+    repo, base = _repo(
+        tmp_path,
+        {
+            "app/mod.py": "VALUE = 1\n",
+            "app/consumer.py": "import app.mod\n",
+            "tests/test_existing.py": "def test_existing(): pass\n",
+        },
+    )
+    _write(repo, {"app/mod.py": "VALUE = 1\n\nclass Added:\n    pass\n"})
+    test_id = "tests/test_existing.py::test_existing"
+    trace = TestTrace(
+        test_id=test_id,
+        outcome="passed",
+        duration_ms=1,
+        coverage={"app/consumer.py": [1]},
+        symbols={"app/consumer.py": ["<module>"]},
+    )
+
+    _, selection = _select_worktree(
+        repo,
+        base,
+        monkeypatch,
+        tmp_path / "trace.db",
+        {test_id: trace},
+        lazy=lazy,
+    )
+
+    assert not selection.full_run
+    assert selection.tests == [test_id]
+
+
+@pytest.mark.parametrize("lazy", [False, True])
+def test_data_change_full_runs_to_include_dynamically_added_tests(tmp_path, monkeypatch, lazy):
+    repo, base = _repo(
+        tmp_path,
+        {"tests/test_existing.py": "def test_existing(): pass\n", "cases.data": "old\n"},
+    )
+    _write(repo, {"cases.data": "new\n"})
+
+    _, selection = _select_worktree(repo, base, monkeypatch, tmp_path / "trace.db", lazy=lazy)
+
+    assert selection.full_run
+    assert selection.tests == []
+
+
+@pytest.mark.parametrize("missing", ["old", "new"])
+@pytest.mark.parametrize("lazy", [False, True])
+def test_missing_modified_source_evidence_full_runs(tmp_path, monkeypatch, missing, lazy):
+    repo, base = _repo(tmp_path, {"app/mod.py": "def helper():\n    return 1\n"})
+    _write(repo, {"app/mod.py": "def helper():\n    return 2\n"})
+    if missing == "old":
+        monkeypatch.setattr(engine, "git_show_many", lambda *args: {"app/mod.py": None})
+    else:
+        monkeypatch.setattr(engine, "source_at", lambda *args: None)
+
+    _, selection = _select_worktree(repo, base, monkeypatch, tmp_path / "trace.db", lazy=lazy)
+
+    assert selection.full_run
+    assert "missing source evidence" in " ".join(selection.notes)
 
 
 def test_test_body_change_still_selects_only_that_file(tmp_path, monkeypatch):

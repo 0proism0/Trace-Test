@@ -179,16 +179,17 @@ class LogisticModel:
 
 def platt_fit(
     raw_scores: list[float], labels: list[int], epochs: int = 400, lr: float = 0.05
-) -> tuple[float, float]:
-    """Platt scaling: fit sigmoid(a*logit(q)+b) on held-out (scores, labels).
+) -> tuple[float, float] | None:
+    """Fit Platt scaling, or return None when calibration is undefined.
 
     评审 #5：正样本权重 w 会改变概率含义（理想模型下 q = wp/(wp+1-p)）。
     只有在无泄漏、代表实际分布的校准集上拟合后，输出才可作为风险概率。
+    Empty and single-class inputs are uncalibrated, never an identity fit.
     """
     a, b = 1.0, 0.0
     n = len(raw_scores)
     if n == 0 or sum(labels) == 0 or sum(labels) == n:
-        return a, b
+        return None
     zs = [
         math.log(min(max(q, 1e-9), 1 - 1e-9) / (1 - min(max(q, 1e-9), 1 - 1e-9)))
         for q in raw_scores

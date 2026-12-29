@@ -95,6 +95,6 @@ result means the raw scores were computed after enabling calibration).
 - Real TB-scale deployment, Parquet-at-scale, multi-writer server
   coordination, PostgreSQL CLI compatibility, and live-PostgreSQL integration
   (the direct-store round trip still needs TBS_PG_DSN).
-- End-to-end generation-based reader visibility and bounded retention of all
-  immutable manifests/deltas/blobs.
+- Bounded retention of all immutable manifests/deltas/blobs. SQLite readers
+  resolve published generations; real multi-writer coordination remains open.
 - ML promotion beyond shadow mode (gated on real audit history volume).

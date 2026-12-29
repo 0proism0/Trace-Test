@@ -88,9 +88,23 @@ def test_unset_or_zero_uses_normal_selection(monkeypatch, tmp_path, disabled, co
         return SimpleNamespace(), selection
 
     monkeypatch.setattr(cli, "_resolve_selection", fake_resolve)
+    run_calls = []
+    if command == "run":
+        monkeypatch.setattr(
+            cli,
+            "run_and_record_result",
+            lambda *args, **kwargs: (
+                run_calls.append((args, kwargs))
+                or SimpleNamespace(record=SimpleNamespace(), returncode=0)
+            ),
+        )
+        monkeypatch.setattr(cli, "_persist_run_evidence", lambda *args: None)
 
     assert cli.main([command, "--repo", str(tmp_path)]) == 0
     assert len(calls) == 1
+    if command == "run":
+        assert run_calls[0][1]["pytest_args"] is None
+        assert run_calls[0][1]["expected_test_ids"] is None
 
 
 def test_postgres_dsn_fails_fast_before_backend_connection(monkeypatch, tmp_path):

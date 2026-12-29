@@ -476,7 +476,7 @@ Policy rules, in order. **Each rule that fires must be logged into the explanati
 5. Otherwise → trace-overlap selection at file level.
 6. Always append a **canary set**: a small random sample (default 5%) of *unselected* tests, run anyway. Canaries are your continuous false-skip detector between formal audits, and in Phase 4 they become your exploration data. Non-negotiable.
 
-Output format: newline-separated pytest node IDs to stdout (pipeable: `pytest $(tbs select)`), plus `--explain` human report and `--json` for CI.
+Output format: newline-separated pytest node IDs to stdout, plus `--explain` human report and `--json` for CI. Text stdout is only a node-ID stream: a full-run fallback intentionally emits no IDs, so never interpret empty output as “run nothing.” Use `tbs run` for execution, or inspect `full_run` in `tbs select --json` and invoke bare pytest when it is true.
 
 ## Step 1.5 — `tbs run` and CI integration
 
