@@ -104,9 +104,9 @@ def replay(
                 historical_repo,
                 diff,
             ):
-                snapshot = store.nearest_snapshot(historical_repo, diff.base)
+                snapshot = store.nearest_snapshot(historical_repo, diff.base, as_of=prediction_time)
 
-                if snapshot is None or snapshot.recorded_at >= prediction_time:
+                if snapshot is None:
                     report.errors.append(f"{range_desc}: no valid historical snapshot")
                     continue
 

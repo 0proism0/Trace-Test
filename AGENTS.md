@@ -65,8 +65,10 @@ result means the raw scores were computed after enabling calibration).
    [prediction_time, audit recorded_at AFTER finalize]. Current-run outcomes
    must never self-label flaky/pre-existing (use as_of cutoffs).
 4. **Shard publication**: publish only when all shards arrive AND the
-   collection manifest is covered. Fresh evidence first; union with old
-   snapshots only via _union_fresh_universe (deleted tests never resurrect).
+   collection manifest is covered. Keep the pending plan until publication
+   succeeds; a later deletion is an idempotent cleanup. Fresh evidence first;
+   union with old snapshots only via _union_fresh_universe (deleted tests never
+   resurrect).
 5. **Every execution exactly once**: execution_id = run_id:test_id with
    partial unique indexes; pending shards record evidence but are never
    selectable.

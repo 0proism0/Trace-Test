@@ -41,13 +41,13 @@ def _publish_generation(
 ) -> None:
     """Transition a generation without opening or committing a transaction."""
     row = store.con.execute(
-        "SELECT project_id, status, created_at FROM publication_generations "
+        "SELECT project_id, status, created_at, rowid FROM publication_generations "
         "WHERE generation_id = ?",
         (generation_id,),
     ).fetchone()
     if row is None:
         raise ValueError(f"unknown generation {generation_id}")
-    project_id, status, created_at = row
+    project_id, status, created_at, generation_rowid = row
     if status == "published":
         return
     if status not in ("pending", "publishing"):
@@ -56,14 +56,15 @@ def _publish_generation(
         raise ValueError(f"generation {generation_id} is incomplete")
 
     current = store.con.execute(
-        "SELECT c.generation_id, g.status, g.created_at FROM current_generation AS c "
+        "SELECT c.generation_id, g.status, g.created_at, g.rowid "
+        "FROM current_generation AS c "
         "LEFT JOIN publication_generations AS g "
         "ON g.generation_id = c.generation_id WHERE c.project_id = ?",
         (project_id,),
     ).fetchone()
     if current is not None and current[1] != "published":
         raise ValueError(f"current generation {current[0]} is not published")
-    older = current is not None and current[2] > created_at
+    older = current is not None and (current[2], current[3]) > (created_at, generation_rowid)
     if older and not allow_older:
         raise ValueError(f"generation {generation_id} is older than the current generation")
 

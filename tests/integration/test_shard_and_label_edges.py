@@ -8,9 +8,10 @@ from pathlib import Path
 
 import pytest
 
+import tbs.recorder.delta as delta_mod
 from tbs.predict.features import build_dataset
 from tbs.recorder.delta import record
-from tbs.recorder.runner import run_and_record
+from tbs.recorder.runner import TestTrace, TraceRecord, run_and_record
 from tbs.store.db import SQLiteTraceStore
 
 FIXTURE = Path(__file__).resolve().parent.parent / "fixtures" / "demo_project"
@@ -97,3 +98,44 @@ def test_publication_does_not_duplicate_execution_evidence(store):
         subprocess.run(
             ["git", "-C", str(FIXTURE), "checkout", "-q", "main"], check=True, capture_output=True
         )
+
+
+@pytest.mark.parametrize("after_publish", [False, True])
+def test_failed_shard_publication_preserves_pending_plan(tmp_path, monkeypatch, after_publish):
+    store = SQLiteTraceStore(tmp_path / "t.db")
+    fake = TraceRecord(
+        schema_version=2,
+        commit="c1",
+        recorded_at=100.0,
+        env_fingerprint="fp",
+        duration_ms_total=1,
+        run_id="shard-run",
+        tests={"t1": TestTrace(test_id="t1", outcome="passed", duration_ms=1)},
+    )
+    monkeypatch.setattr(delta_mod, "head_commit", lambda repo: "c1")
+    monkeypatch.setattr(delta_mod, "collect_test_ids", lambda *args, **kwargs: ["t1"])
+    monkeypatch.setattr(delta_mod, "run_and_record", lambda *args, **kwargs: fake)
+    real_put = store.put_snapshot
+    should_fail = [True]
+
+    def fail_once(record, **kwargs):
+        if should_fail[0] and kwargs.get("publish", True):
+            should_fail[0] = False
+            if after_publish:
+                real_put(record, **kwargs)
+            raise RuntimeError("simulated publication failure")
+        return real_put(record, **kwargs)
+
+    monkeypatch.setattr(store, "put_snapshot", fail_once)
+    with pytest.raises(RuntimeError, match="simulated publication failure"):
+        delta_mod.record(".", store, shard=(1, 1))
+
+    assert store.pending_shard_status("c1") == (1, 1)
+    pending = store.pending_snapshot("c1")
+    assert pending is not None and set(pending.tests) == {"t1"}
+
+    stats = delta_mod.record(".", store, shard=(1, 1))
+    assert "published" in stats.mode
+    assert store.pending_shard_status("c1") == (0, 0)
+    assert set(store.get_snapshot("c1").tests) == {"t1"}
+    store.close()

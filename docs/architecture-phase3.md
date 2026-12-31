@@ -8,7 +8,8 @@ Phase 3 的三项要求：PG 控制面、对象存储数据面、服务端发布
 - `publication_generations`：pending → publishing → published 状态机，
   每代际有唯一 generation_id（即幂等键）；
 - `current_generation`：读者指针，只在调用方显式声明制品完整后翻转，
-  并检查状态与新旧顺序；
+  并按 `(created_at, rowid)` 检查全序；相同时间戳不会使指针回退或提前
+  暴露较新的代际；
 - `recover_pending`：崩溃后列出未完成代际，可直接重试发布（幂等），
   pending manifest 不丢失。
 - SQLite 的 `put_snapshot`/`ingest_stream` 在同一事务内写入制品、manifest、

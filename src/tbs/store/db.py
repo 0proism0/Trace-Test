@@ -290,7 +290,7 @@ class SQLiteTraceStore(TraceStore):
         )
         if raw_row is not None:
             stored_record = TraceRecord.from_json(zlib.decompress(raw_row[0]).decode())
-            self._assert_exact_retry(record, stored_record.tests, mid)
+            self._assert_exact_retry(record, stored_record.tests, mid, check_execution=True)
             if stored_record.commit != record.commit:
                 raise ValueError(f"retry with conflicting commit for manifest {mid}")
             if stored_record.env_fingerprint != record.env_fingerprint:
@@ -340,14 +340,22 @@ class SQLiteTraceStore(TraceStore):
 
     @staticmethod
     def _assert_exact_retry(
-        record: TraceRecord, stored_tests: dict[str, TestTrace], mid: str
+        record: TraceRecord,
+        stored_tests: dict[str, TestTrace],
+        mid: str,
+        check_execution: bool = False,
     ) -> None:
         if set(record.tests) != set(stored_tests):
             raise ValueError(f"retry with conflicting universe for manifest {mid}")
         for tid, trace in record.tests.items():
-            if trace.test_id != tid or stored_tests[tid].test_id != tid:
+            stored = stored_tests[tid]
+            if trace.test_id != tid or stored.test_id != tid:
                 raise ValueError(f"retry with conflicting ownership for {tid} on {mid}")
-            if _trace_blob(trace) != _trace_blob(stored_tests[tid]):
+            if check_execution and trace.outcome != stored.outcome:
+                raise ValueError(f"retry with conflicting outcome for {tid} on {mid}")
+            if check_execution and trace.duration_ms != stored.duration_ms:
+                raise ValueError(f"retry with conflicting duration for {tid} on {mid}")
+            if _trace_blob(trace) != _trace_blob(stored):
                 raise ValueError(f"retry with conflicting trace for {tid} on {mid}")
 
     def _write_publication(self, record: TraceRecord, mid: str, streaming: bool) -> None:
@@ -542,7 +550,10 @@ class SQLiteTraceStore(TraceStore):
             "m.project_id = 'default'",
             "g.status = 'published'",
             "current.status = 'published'",
-            "g.created_at <= current.created_at",
+            (
+                "(g.created_at < current.created_at OR "
+                "(g.created_at = current.created_at AND g.rowid <= current.rowid))"
+            ),
         ]
         params: list = []
         if commit is not None:
@@ -1078,15 +1089,21 @@ class SQLiteTraceStore(TraceStore):
         ).fetchone()
         return (len(json.loads(row[0])), row[1]) if row else (0, 0)
 
-    def pop_pending_snapshot(self, commit: str) -> TraceRecord | None:
+    def pending_snapshot(self, commit: str) -> TraceRecord | None:
         row = self.con.execute(
             "SELECT record_json FROM pending_snapshots WHERE commit_hash = ?", (commit,)
         ).fetchone()
-        if not row:
-            return None
+        return TraceRecord.from_json(zlib.decompress(row[0]).decode()) if row else None
+
+    def delete_pending_snapshot(self, commit: str) -> None:
         with self.con:
             self.con.execute("DELETE FROM pending_snapshots WHERE commit_hash = ?", (commit,))
-        return TraceRecord.from_json(zlib.decompress(row[0]).decode())
+
+    def pop_pending_snapshot(self, commit: str) -> TraceRecord | None:
+        record = self.pending_snapshot(commit)
+        if record is not None:
+            self.delete_pending_snapshot(commit)
+        return record
 
     # ---- canary 历史（评审：跨轮探索覆盖）----
     def log_canaries(self, commit: str, test_ids: list[str]) -> None:

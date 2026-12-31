@@ -9,6 +9,7 @@ import pytest
 
 from tbs.diff.git_diff import DiffResult
 from tbs.predict.features import FeatureExtractor
+from tbs.predict.replay import replay
 from tbs.recorder.runner import SCHEMA_VERSION, TestTrace, TraceRecord
 from tbs.select.engine import select
 from tbs.store.db import SQLiteTraceStore
@@ -149,6 +150,10 @@ def test_pending_generation_is_invisible_and_old_generation_remains_readable(tmp
 
     with store.con:
         store.con.execute(
+            "UPDATE publication_generations SET created_at = 500 WHERE generation_id IN (?, ?)",
+            (old_mid, new_mid),
+        )
+        store.con.execute(
             "UPDATE publication_generations SET status = 'pending', published_at = NULL "
             "WHERE generation_id = ?",
             (new_mid,),
@@ -170,4 +175,58 @@ def test_pending_generation_is_invisible_and_old_generation_remains_readable(tmp
     assert published.recorded_at == 200
     assert published.tests["t1"].symbols["a.py"] == ["f", "g"]
     assert store._hot_indexes_match_visible_generation("c1")
+    store.close()
+
+
+def test_replay_uses_older_snapshot_at_prediction_cutoff(tmp_path, monkeypatch):
+    repo, base, head = _git_with_empty_second_commit(tmp_path)
+    store = SQLiteTraceStore(tmp_path / "t.db")
+    store.put_snapshot(_record(base, "old", 100, ("old",)))
+    store.put_snapshot(_record(head, "new", 200, ("new",)))
+    audit_id = store.create_audit(
+        head,
+        f"{head}..{head}",
+        head,
+        head,
+        prediction_time=150,
+    )
+    store.put_outcomes(head, {"t1": ("passed", 1)}, audit_id=audit_id)
+    store.finalize_audit(audit_id, False, 1, 0, [], [])
+    monkeypatch.setattr("tbs.select.engine.env_fingerprint", lambda *args, **kwargs: "fp")
+
+    report = replay(store, str(repo))
+
+    assert report.errors == []
+    assert len(report.rows) == 1
+    assert report.rows[0].note == ""
+    store.close()
+
+
+@pytest.mark.parametrize("api", ["put", "stream"])
+def test_same_run_retry_rejects_conflicting_outcome(tmp_path, api):
+    store = SQLiteTraceStore(tmp_path / "t.db")
+    original = _record("c1", "run-1", 100)
+    if api == "put":
+        store.put_snapshot(original)
+    else:
+        store.ingest_stream("c1", "fp", "run-1", iter([("t1", _entry())]))
+    before = _publication_state(store)
+
+    if api == "put":
+        retry = copy.deepcopy(original)
+        retry.tests["t1"].outcome = "failed"
+        with pytest.raises(ValueError, match="conflicting outcome"):
+            store.put_snapshot(retry)
+    else:
+        retry_entry = _entry()
+        retry_entry["outcome"] = "failed"
+        with pytest.raises(ValueError, match="conflicting outcome"):
+            store.ingest_stream(
+                "c1",
+                "fp",
+                "run-1",
+                iter([("t1", retry_entry)]),
+            )
+    assert _publication_state(store) == before
+    assert store.con.execute("SELECT outcome FROM outcomes").fetchall() == [("passed",)]
     store.close()

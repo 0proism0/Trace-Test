@@ -139,7 +139,7 @@ def record(
                         "shards complete but collected-test manifest not covered; "
                         "refusing to publish an incomplete suite"
                     )
-                merged_pending = store.pop_pending_snapshot(record.commit)
+                merged_pending = store.pending_snapshot(record.commit)
                 assert merged_pending is not None
                 # executed=set()：运行证据已在各分片录制时记录，发布不重复；
                 # artifact=False：版本制品也已在分片阶段写入。
@@ -151,6 +151,7 @@ def record(
                 store.put_snapshot(
                     merged_pending, executed=set(), artifact=False, merge_existing=True
                 )
+                store.delete_pending_snapshot(record.commit)
                 return DeltaStats(
                     f"shard {shard[0]}/{shard[1]} (complete, published)",
                     len(record.tests),

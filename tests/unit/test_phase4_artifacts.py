@@ -116,6 +116,11 @@ def test_feature_export_content_keys_retry_and_change(store, tmp_path, monkeypat
 def test_generation_rejects_incomplete_and_older_publication(store):
     older = begin_generation(store, "p", "c1")
     newer = begin_generation(store, "p", "c2")
+    with store.con:
+        store.con.execute(
+            "UPDATE publication_generations SET created_at = 100 WHERE generation_id IN (?, ?)",
+            (older, newer),
+        )
     with pytest.raises(ValueError, match="incomplete"):
         publish_generation(store, older, complete=False)
     assert current_generation(store, "p") is None
